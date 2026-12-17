@@ -1,7 +1,8 @@
 # Execução local dos testes (preparada, ainda não verificada localmente).
-# No Databricks serverless (ambiente 5) pyspark/delta vêm do runtime e
-# pyarrow 21.0.0 e pytest 8.3.5 já estão instalados.
-pyspark>=4.0,<4.1
-delta-spark>=4.0,<4.1
+# Medido no job serverless (ambiente 5): servidor Spark 4.2.0; cliente pyspark (Spark Connect) 4.1.0.
+# pyspark segue a versão do servidor. delta-spark 4.5.0 declara pyspark >=4.1.0,<=4.3.0 no PyPI;
+# a tabela de compatibilidade publicada do Delta não lista Spark 4.2, então a combinação é hipótese.
+pyspark==4.2.0
+delta-spark==4.5.0
 pyarrow==21.0.0
 pytest==8.3.5

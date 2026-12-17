@@ -1,0 +1,44 @@
+# Definição versionada do job de testes (serverless).
+# O workspace vem do perfil da CLI (--profile); nenhum caminho pessoal fica no repositório.
+#
+#   databricks bundle validate --profile <perfil>
+#   databricks bundle deploy   --profile <perfil>
+#   databricks bundle run testes_cenarios --profile <perfil>
+
+bundle:
+  name: ifood-case
+  engine: direct
+
+targets:
+  dev:
+    default: true
+    workspace:
+      root_path: ~/.bundle/${bundle.name}/${bundle.target}
+
+resources:
+  jobs:
+    testes_cenarios:
+      name: ifood-case-testes-cenarios
+      max_concurrent_runs: 1
+      timeout_seconds: 3600
+      tasks:
+        - task_key: pytest_cenarios
+          environment_key: testes
+          spark_python_task:
+            python_file: ./tests/executar_no_databricks.py
+            parameters:
+              - --raiz
+              - ${workspace.file_path}
+              - --base
+              - /Volumes/workspace/ifood_case/landing/_testes/execucao
+              - --schema
+              - workspace.ifood_case
+              - --junit
+              - /Volumes/workspace/ifood_case/landing/_testes/resultados/pytest_{{job.run_id}}.xml
+      environments:
+        - environment_key: testes
+          spec:
+            environment_version: "5"
+            dependencies:
+              - pytest==8.3.5
+              - pyarrow==21.0.0
