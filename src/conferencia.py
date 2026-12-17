@@ -146,9 +146,9 @@ def entradas_do_lote(eventos) -> dict[str, frozenset | None]:
     return entradas
 
 
-def entradas_do_sdp(atualizacao: dict) -> frozenset:
-    """Fluxos da Bronze de uma atualização do pipeline: um por versão pousada (arquivo e hash)."""
-    return frozenset(f for f in atualizacao["fluxos"] if f.startswith("bronze_"))
+def entradas_do_sdp(atualizacao: dict) -> frozenset | None:
+    """Entradas da Bronze, uma por versão pousada. Sem fluxos registrados não há par comprovado."""
+    return frozenset(f for f in atualizacao["fluxos"] if f.startswith("bronze_")) or None
 
 
 def par_idempotencia(execucoes: Sequence[T], entradas: Callable[[T], Hashable | None]) -> tuple[T, T] | None:

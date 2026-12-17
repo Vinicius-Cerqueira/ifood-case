@@ -82,7 +82,8 @@ def _atualizacao(id_, *bronze):
     ([(1, A), (2, A, B), (3, A), (4, A)], (3, 4)),  # trecho final, não a primeira com as mesmas entradas
     ([(1, A)], None),
     ([], None),
-], ids=["a_b_b", "a_a", "a_a_a", "a_b", "a_b_a_a", "uma", "nenhuma"])
+    ([(1,), (2,)], None),  # duas atualizações sem fluxos registrados não provam entradas iguais
+], ids=["a_b_b", "a_a", "a_a_a", "a_b", "a_b_a_a", "uma", "nenhuma", "sem_fluxos"])
 def test_par_idempotencia_sdp(sequencia, par):
     atualizacoes = [_atualizacao(i, *fluxos) for i, *fluxos in sequencia]
     escolhido = par_idempotencia(atualizacoes, entradas_do_sdp)

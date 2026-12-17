@@ -8,8 +8,8 @@ versão antiga e a corrigida passarem juntas. Por lote, confere:
 - Bronze na janela x Silver: contagem e soma exata (DECIMAL) de total_amount;
 - Bronze x arquivo pousado: contagem total igual ao num_rows dos metadados do Parquet;
 - Bronze com uma única carga (um só ingerido_em) por lote.
-Paridade com o SDP (sdp.transformacoes.validacao_por_lote): lá a Silver é agregada inteira
-contra a Bronze na janela, e as mesmas linhas reprovam a contagem e a soma.
+O SDP (sdp.transformacoes.validacao_por_lote) também compara o total da Silver com a contagem
+na janela da própria Silver, mesmo quando a soma e a contagem da Bronze coincidem.
 
 Registro em `publicacoes` (só inserções), em dois eventos:
 - `validada`: intenção de publicar a versão da Silver que passou na validação;

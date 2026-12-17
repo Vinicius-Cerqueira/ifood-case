@@ -96,7 +96,7 @@ def _validacao():
     name="validacao_lotes",
     comment="Números da validação por lote (arquivo_origem, sha256); expectativas que falham a atualização.",
 )
-@dp.expect_all_or_fail(tr.REGRAS)
+@dp.expect_all_or_fail({nome: f"NOT array_contains(motivos, '{nome}')" for nome in tr.REGRAS})
 def validacao_lotes():
     return _validacao()
 

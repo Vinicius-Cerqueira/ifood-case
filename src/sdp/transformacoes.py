@@ -37,6 +37,7 @@ REGRAS = {
     "bronze_igual_ao_parquet": "coalesce(linhas_bronze = linhas_parquet, false)",
     "contagem_bronze_silver": "coalesce(linhas_bronze_janela, 0) = coalesce(linhas_silver, 0)",
     "soma_bronze_silver": "soma_bronze_janela <=> soma_silver",
+    "silver_na_janela": "coalesce(linhas_silver_janela, 0) = coalesce(linhas_silver, 0)",
 }
 
 
@@ -194,9 +195,8 @@ def validacao_por_lote(bronze: DataFrame, silver: DataFrame, esperados: DataFram
 
     Mesmas regras do lote (batch.publicacao.validar_publicacao): contagem e soma DECIMAL de
     total_amount da Bronze na janela x Silver inteira, contagem da Bronze = num_rows do Parquet
-    pousado, uma carga por lote, e nenhum lote na Silver fora das versões aprovadas. Como a Silver
-    entra inteira, uma linha dela fora da janela ou sem embarque reprova a contagem e a soma; no
-    lote, a mesma linha reprova a regra "Silver inteira na janela".
+    pousado, uma carga por lote e só versões aprovadas na Silver. Conferimos a janela na própria
+    Silver porque trocar só o horário de uma corrida pode preservar tanto a contagem como a soma.
     """
     na_janela = filtro_janela(cfg)
     chave = ["arquivo_origem", "sha256"]
@@ -208,6 +208,7 @@ def validacao_por_lote(bronze: DataFrame, silver: DataFrame, esperados: DataFram
     )
     agg_silver = silver.groupBy(*chave).agg(
         F.count(F.lit(1)).alias("linhas_silver"),
+        F.count(F.when(na_janela, 1)).alias("linhas_silver_janela"),
         F.sum(F.col("total_amount").cast(SOMA)).alias("soma_silver"),
     )
     previstos = esperados.withColumn("aprovado", F.col("sha256").isNotNull())
@@ -218,13 +219,16 @@ def validacao_por_lote(bronze: DataFrame, silver: DataFrame, esperados: DataFram
         .select(
             "arquivo_origem", "sha256", "aprovado", "linhas_parquet", "linhas_bronze", "cargas",
             "linhas_bronze_janela", "soma_bronze_janela", "linhas_silver", "soma_silver",
+            "linhas_silver_janela",
         )
     )
     motivos = F.filter(
         F.array(*[F.when(~F.expr(regra), F.lit(nome)) for nome, regra in REGRAS.items()]),
         lambda m: m.isNotNull(),
     )
-    return lotes.withColumn("motivos", motivos).withColumn("ok", F.size("motivos") == 0)
+    # A contagem auxiliar não faz parte do contrato de validacao_lotes.
+    return (lotes.withColumn("motivos", motivos).drop("linhas_silver_janela")
+            .withColumn("ok", F.size("motivos") == 0))
 
 
 def liberacao(validacao: DataFrame) -> DataFrame:

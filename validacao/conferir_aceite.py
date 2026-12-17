@@ -247,7 +247,7 @@ criterio("contrato da Gold (cinco colunas e tipos)", CONTRATO_GOLD, tipos)
 if args.motor == "sdp":
     # Sem viagem no tempo nas materialized views: a Silver e a Gold de cada execução são comparadas
     # com a mesma versão publicada do lote (validacao/comparar_motores.py). Aqui: a Bronze.
-    detalhe("idempotencia_entradas", [{"id": a["id"], "inicio": a["inicio"], "fluxos_bronze": sorted(entradas_do_sdp(a))}
+    detalhe("idempotencia_entradas", [{"id": a["id"], "inicio": a["inicio"], "fluxos_bronze": sorted(entradas_do_sdp(a) or ())}
                                       for a in concluidas])
     par = par_idempotencia(concluidas, entradas_do_sdp)
     if par:

@@ -182,14 +182,23 @@ CASOS_VALIDACAO = {
         BRONZE, [l for l in _janela(BRONZE) if l[4] != 7.0], ESPERADOS,
         {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
     ),
-    # Paridade com o lote: linha da Silver fora da janela ou sem embarque reprova o lote.
+    # Uma linha extra altera a contagem. Uma troca de horário pode preservar até a soma.
     "silver_sem_filtro_de_janela": (
-        BRONZE, BRONZE, ESPERADOS, {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
+        BRONZE, BRONZE, ESPERADOS,
+        {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver", "silver_na_janela"]},
     ),
     "silver_com_embarque_nulo": (
         BRONZE + [SEM_EMBARQUE], _janela(BRONZE) + [SEM_EMBARQUE],
         [tr.LoteEsperado(JAN, H1, f"/l/{JAN}", 4), ESPERADOS[1]],
-        {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
+        {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver", "silver_na_janela"]},
+    ),
+    # Janeiro continua com 2 linhas e US$ 17. Só o embarque da linha de US$ 7 é inválido.
+    "silver_mesma_soma_data_fora": (
+        BRONZE, [BRONZE[0], _l(JAN, H1, "1999-12-31 10:00:00", 7.0), BRONZE[3]],
+        ESPERADOS, {(JAN, H1): ["silver_na_janela"]},
+    ),
+    "silver_mesma_soma_data_nula": (
+        BRONZE, [BRONZE[0], SEM_EMBARQUE, BRONZE[3]], ESPERADOS, {(JAN, H1): ["silver_na_janela"]},
     ),
 }
 
@@ -200,6 +209,7 @@ def test_validacao_por_lote_e_trava_da_gold(spark, caso):
     df_bronze = spark.createDataFrame(bronze, ESQUEMA_LOTE)
     df_silver = spark.createDataFrame(silver, ESQUEMA_LOTE)
     validacao = tr.validacao_por_lote(df_bronze, df_silver, tr.esperados_df(spark, esperados), JANELA)
+    assert "linhas_silver_janela" not in validacao.columns
 
     motivos = {(r["arquivo_origem"], r["sha256"]): list(r["motivos"]) for r in validacao.collect()}
     assert {k: v for k, v in motivos.items() if v} == reprovados
