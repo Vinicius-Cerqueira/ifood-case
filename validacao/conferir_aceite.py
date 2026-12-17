@@ -2,11 +2,15 @@
 
 Tarefa spark_python_task. Parâmetros:
   --raiz      pasta do repositório no workspace
-  --config    configuração relativa à raiz (padrão: config/pipeline.json)
+  --motor     lote (padrão) ou sdp
+  --config    configuração relativa à raiz (padrão: config/pipeline.json; config/sdp.json no sdp)
   --saida     arquivo JSON com o resultado completo (opcional, ex.: no Volume)
 
-Lê a Silver e a Gold nas versões do último evento 'publicada' do registro. Nenhuma tabela
-é alterada.
+Lote: lê a Silver e a Gold nas versões do último evento 'publicada' do registro.
+SDP: o registro é o log de eventos do pipeline. As materialized views não têm viagem no tempo,
+então a conferência lê o conteúdo atual e exige que a última atualização terminada tenha sido
+concluída com a Silver, a validação e a Gold concluídas (o equivalente a "versão atual = versão
+do último 'publicada'"). Nenhuma tabela é alterada.
 
 Procedência dos valores de REFERENCIA: foram fornecidos de fora do repositório, calculados em
 DuckDB sobre os arquivos de origem. A consulta que os produziu não faz parte do repositório,
@@ -24,9 +28,11 @@ sys.dont_write_bytecode = True
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--raiz", required=True)
-parser.add_argument("--config", default="config/pipeline.json")
+parser.add_argument("--motor", choices=["lote", "sdp"], default="lote")
+parser.add_argument("--config", default=None)
 parser.add_argument("--saida", default=None)
 args = parser.parse_args()
+args.config = args.config or ("config/sdp.json" if args.motor == "sdp" else "config/pipeline.json")
 sys.path.insert(0, os.path.join(args.raiz, "src"))
 
 import numpy as np  # noqa: E402
@@ -58,7 +64,8 @@ MES_EMBARQUE = F.date_format("tpep_pickup_datetime", "yyyy-MM")
 
 spark = SparkSession.builder.getOrCreate()
 cfg = carregar_config(os.path.join(args.raiz, args.config))
-resultado = {"spark_version": spark.version, "criterios": [], "detalhes": {}}
+resultado = {"spark_version": spark.version, "motor": args.motor, "criterios": [], "detalhes": {}}
+TERMINAIS = ("COMPLETED", "FAILED", "CANCELED")
 
 
 def criterio(nome, referencia, observado, bate=None):
@@ -78,22 +85,72 @@ def detalhe(nome, valor):
         print("   ", valor)
 
 
-# ------------------------------------------------------------ versões publicadas
-eventos = spark.table(cfg.publicacoes).orderBy("registrado_em").collect()
-detalhe("registro_publicacoes", [
-    {"evento": e["evento"], "versao_silver": e["versao_silver"], "versao_gold": e["versao_gold"],
-     "registrado_em": str(e["registrado_em"]), "id_execucao": e["id_execucao"]} for e in eventos])
-publicadas = [e for e in eventos if e["evento"] == "publicada"]
-ultima = publicadas[-1]
-silver = spark.sql(f"SELECT * FROM {cfg.silver} VERSION AS OF {ultima['versao_silver']}")
-gold = spark.sql(f"SELECT * FROM {cfg.gold} VERSION AS OF {ultima['versao_gold']}")
+def _curto(nome):
+    return (nome or "").replace("`", "").rsplit(".", 1)[-1]
 
-# A versão atual das tabelas deve ser a do último 'publicada': uma escrita fora do pipeline,
-# ou uma Silver reescrita depois de uma validação que falhou, aparece aqui.
-atuais = {"silver": versao_atual(spark, cfg.silver), "gold": versao_atual(spark, cfg.gold)}
-detalhe("versoes_atuais", atuais)
-criterio("versão atual da Silver e da Gold = versões do último 'publicada'",
-         {"silver": ultima["versao_silver"], "gold": ultima["versao_gold"]}, atuais)
+
+def atualizacoes_sdp():
+    """Atualizações do pipeline em ordem, com o último status de cada fluxo, as linhas escritas
+    pelos fluxos e as expectativas reportadas (lidas do log de eventos)."""
+    estados = spark.sql(f"""
+        SELECT origin.update_id AS id, min(timestamp) AS inicio, max(timestamp) AS fim,
+               max_by(details:update_progress.state, timestamp) AS estado
+        FROM {cfg.publicacoes} WHERE event_type = 'update_progress'
+        GROUP BY origin.update_id ORDER BY inicio""").collect()
+    por_id = {r["id"]: {"id": r["id"], "inicio": str(r["inicio"]), "fim": r["fim"], "estado": r["estado"],
+                        "fluxos": {}, "linhas_saida": {}, "expectativas": []} for r in estados}
+    for r in spark.sql(f"""
+            SELECT origin.update_id AS id, origin.flow_name AS fluxo,
+                   details:flow_progress.status AS status,
+                   CAST(details:flow_progress.metrics.num_output_rows AS BIGINT) AS linhas,
+                   details:flow_progress.data_quality.expectations AS expectativas
+            FROM {cfg.publicacoes} WHERE event_type = 'flow_progress' ORDER BY timestamp""").collect():
+        if r["id"] not in por_id:
+            continue
+        a, fluxo = por_id[r["id"]], _curto(r["fluxo"])
+        if r["status"]:  # eventos só de métricas não trazem status
+            a["fluxos"][fluxo] = r["status"]
+        a["linhas_saida"][fluxo] = a["linhas_saida"].get(fluxo, 0) + (r["linhas"] or 0)
+        if r["expectativas"]:
+            a["expectativas"] += [dict(e, fluxo=fluxo) for e in json.loads(r["expectativas"])]
+    return list(por_id.values())
+
+
+if args.motor == "lote":
+    # -------------------------------------------------------- versões publicadas
+    eventos = spark.table(cfg.publicacoes).orderBy("registrado_em").collect()
+    detalhe("registro_publicacoes", [
+        {"evento": e["evento"], "versao_silver": e["versao_silver"], "versao_gold": e["versao_gold"],
+         "registrado_em": str(e["registrado_em"]), "id_execucao": e["id_execucao"]} for e in eventos])
+    publicadas = [e for e in eventos if e["evento"] == "publicada"]
+    ultima = publicadas[-1]
+    silver = spark.sql(f"SELECT * FROM {cfg.silver} VERSION AS OF {ultima['versao_silver']}")
+    gold = spark.sql(f"SELECT * FROM {cfg.gold} VERSION AS OF {ultima['versao_gold']}")
+
+    # A versão atual das tabelas deve ser a do último 'publicada': uma escrita fora do pipeline,
+    # ou uma Silver reescrita depois de uma validação que falhou, aparece aqui.
+    atuais = {"silver": versao_atual(spark, cfg.silver), "gold": versao_atual(spark, cfg.gold)}
+    detalhe("versoes_atuais", atuais)
+    criterio("versão atual da Silver e da Gold = versões do último 'publicada'",
+             {"silver": ultima["versao_silver"], "gold": ultima["versao_gold"]}, atuais)
+else:
+    # -------------------------------------------------------- atualizações do pipeline
+    atualizacoes = atualizacoes_sdp()
+    detalhe("registro_atualizacoes", [dict(a, fim=str(a["fim"])) for a in atualizacoes])
+    terminadas = [a for a in atualizacoes if a["estado"] in TERMINAIS]
+    concluidas = [a for a in terminadas if a["estado"] == "COMPLETED"]
+    ultima = terminadas[-1]
+    publicacao = [_curto(cfg.silver), "validacao_lotes", _curto(cfg.gold)]
+    falhas_expectativas = [e for e in ultima["expectativas"] if e.get("failed_records")]
+    criterio("última atualização terminada: concluída, com Silver, validação e Gold concluídas e "
+             "nenhuma expectativa reprovada",
+             {"estado": "COMPLETED", **{f: "COMPLETED" for f in publicacao}, "expectativas_reprovadas": 0},
+             {"estado": ultima["estado"], **{f: ultima["fluxos"].get(f) for f in publicacao},
+              "expectativas_reprovadas": len(falhas_expectativas)})
+    silver = spark.table(cfg.silver)
+    gold = spark.table(cfg.gold)
+    validacao = spark.table(cfg.silver.rsplit(".", 1)[0] + ".validacao_lotes")
+    detalhe("validacao_lotes", [r.asDict() for r in validacao.orderBy("arquivo_origem", "sha256").collect()])
 
 # ------------------------------------------------------------ linhas por arquivo
 aprovadas = [(e.arquivo, e.sha256) for e in carregar_manifesto(cfg.manifesto)
@@ -200,7 +257,32 @@ detalhe("gold_tipos", tipos)
 criterio("contrato da Gold (cinco colunas e tipos)", CONTRATO_GOLD, tipos)
 
 # ------------------------------------------------------------ idempotência
-if len(publicadas) >= 2:
+if args.motor == "sdp":
+    # Sem viagem no tempo nas materialized views: a Silver e a Gold de cada execução são comparadas
+    # com a mesma versão publicada do lote (validacao/comparar_motores.py). Aqui: a Bronze.
+    if len(concluidas) >= 2:
+        primeira, ultima_ok = concluidas[0], concluidas[-1]
+        inseridas = {f: n for f, n in ultima_ok["linhas_saida"].items() if f.startswith("bronze_")}
+        detalhe("linhas_escritas_pelos_fluxos_da_bronze_na_ultima_atualizacao", inseridas)
+        criterio("idempotência: fluxos da Bronze sem linhas na última atualização", 0, sum(inseridas.values()))
+        try:
+            historico = [
+                {"versao": h["version"], "quando": h["timestamp"], "operacao": h["operation"],
+                 "linhas_escritas": int((h["operationMetrics"] or {}).get("numOutputRows") or 0)}
+                for h in spark.sql(f"DESCRIBE HISTORY {cfg.bronze}").collect()]
+            detalhe("bronze_historico", [dict(h, quando=str(h["quando"])) for h in historico])
+            versao_antes = max(h["versao"] for h in historico if h["quando"] <= primeira["fim"])
+            escritas_depois = [h for h in historico if h["quando"] > primeira["fim"] and h["linhas_escritas"]]
+            linhas_antes = spark.sql(f"SELECT count(*) FROM {cfg.bronze} VERSION AS OF {versao_antes}").first()[0]
+            detalhe("bronze_versao_ao_fim_da_primeira_atualizacao", versao_antes)
+            criterio("idempotência: Bronze sem linhas novas", linhas_antes, bronze.count())
+            criterio("idempotência: Bronze sem escrita de linhas depois da primeira atualização", 0,
+                     len(escritas_depois))
+        except Exception as erro:  # histórico de streaming table indisponível: registrado, não inventado
+            detalhe("bronze_historico", f"não disponível: {str(erro)[:300]}")
+    else:
+        print("idempotência: uma única atualização concluída; comparação não aplicável")
+elif len(publicadas) >= 2:
     p1, p2 = publicadas[0], publicadas[-1]
 
     def diferenca(tabela, v1, v2):

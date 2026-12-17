@@ -3,20 +3,22 @@
 Ingestão, disponibilização e análise das corridas Yellow da TLC de janeiro a maio de 2023,
 em PySpark + Delta no Databricks (Free Edition, serverless).
 
-> Estado: fase 2 (pipeline em lote executado com os cinco meses reais, critérios de aceite e
-> idempotência conferidos pelo job `conferencia_aceite`). A versão comparativa em `src/sdp/` e
-> as análises em `analysis/` ainda não foram feitas.
+> Estado: fase 3 (pipeline em lote e versão SDP executados com os cinco meses reais; critérios de
+> aceite conferidos nos dois motores e comparação linha a linha entre eles). As análises em
+> `analysis/` ainda não foram feitas.
 
 ## Estrutura
 
 ```
 config/manifesto.json   versões vigentes (SHA-256) de cada arquivo; só revisão humana altera
-config/pipeline.json    janela, Volume de landing e nomes das tabelas
+config/pipeline.json    janela, Volume de landing e nomes das tabelas (lote)
+config/sdp.json         o mesmo para a versão SDP (schema workspace.ifood_case_sdp)
 src/batch/              implementação principal em lote
 src/executar_pipeline.py  ponto de entrada do job `pipeline_lote`
-src/sdp/                implementação comparativa (Auto Loader + Spark Declarative Pipelines), a fazer
-tests/                  testes de cenário (pytest) com dados pequenos
-validacao/              conferência dos critérios de aceite sobre as tabelas publicadas (só leitura)
+src/sdp/                implementação comparativa (Auto Loader + Spark Declarative Pipelines)
+src/executar_pouso_sdp.py  ponto de entrada da tarefa de pouso do job `pipeline_sdp`
+tests/                  testes de cenário (pytest) com dados pequenos, dos dois motores
+validacao/              conferência dos critérios de aceite e comparação entre motores (só leitura)
 analysis/               respostas às perguntas, a fazer
 ```
 
@@ -81,10 +83,52 @@ evento 'validada' (versão da Silver) ──► Gold (lê essa versão, não a m
 2. Passageiros por hora de embarque em maio: média por corrida excluindo zero e nulo, com cobertura,
    zeros e nulos por hora. Valores de 7 a 9 são mantidos.
 
+## Versão SDP (`src/sdp/`)
+
+Mesmas regras do lote, com Auto Loader na Bronze e Spark Declarative Pipelines na Silver e na Gold.
+As transformações são funções puras em `src/sdp/transformacoes.py`, reaproveitando `src/batch`;
+`src/sdp/definicao_pipeline.py` só as declara como tabelas do pipeline.
+
+```
+job pipeline_sdp
+  tarefa pouso (src/sdp/pouso.py): manifesto + SHA-256, igual ao lote
+     │ diverge/pendente/ausente ──► fora do landing + controle_rejeicoes + tarefa falha (pipeline não roda)
+     ▼ aprovado
+  landing/<arquivo>/sha256_<hash>/<arquivo>   (Volume do schema ifood_case_sdp)
+     ▼
+  tarefa atualizacao (pipeline ifood-case-sdp)
+     um fluxo Auto Loader por versão pousada ──► bronze_corridas (streaming table, só inserção)
+     bronze_corridas ──► silver_corridas (materialized view: versões aprovadas, janela, tipos)
+     bronze + silver ──► validacao_lotes (materialized view; expectativas que falham a atualização)
+     bronze + silver ──► gold_corridas (materialized view; refaz a validação na própria consulta)
+```
+
+| Regra do lote | Como fica no SDP |
+|---|---|
+| hash conferido antes da Bronze | tarefa `pouso` antes do pipeline; o Auto Loader só lê diretórios de versões pousadas, e o pouso só grava versão que conferiu com o hash aprovado (`pathGlobFilter` no nome do arquivo) |
+| Bronze só inserção, um caminho por versão | streaming table com `delta.appendOnly` e `pipelines.reset.allowed = false` (atualização completa não a trunca); um fluxo por versão pousada (`bronze_<mês>_<hash>_<dir>`), com checkpoint próprio |
+| reenvio idêntico não insere | o fluxo de uma versão substituída continua no grafo; se ela voltar a ser aprovada, o checkpoint impede reler o arquivo |
+| inteiro sem representação exata, tipo incompatível | mesma conformação do lote (`planejar_conformacao`); o que no lote é contagem antes de inserir vira guarda por linha (`raise_error`) |
+| validação antes de publicar | `liberacao()` recalcula a validação por lote na consulta da Gold; lote reprovado ou ausente faz a consulta falhar e a Gold mantém o conteúdo anterior |
+| Silver reescrita mesmo se a validação falha | igual: a Silver é atualizada; a Gold não |
+| registro `validada`/`publicada` com versões | log de eventos do pipeline publicado como tabela (`eventos_pipeline`): estado de cada atualização e de cada fluxo, expectativas e linhas escritas |
+
+A Gold não lê `validacao_lotes`: numa atualização a falha de uma expectativa desfaz só o fluxo daquela
+tabela, e a Gold leria o conteúdo anterior (aprovado). Por isso a validação está dentro da consulta
+da Gold, entrando por UNION ALL (uma junção com a Silver vazia poderia ser eliminada pelo otimizador).
+
+| Recurso SDP | Função |
+|---|---|
+| schema `workspace.ifood_case_sdp`, Volumes `landing` e `resultados` | tabelas do pipeline, versões pousadas e saídas da verificação |
+| pipeline `ifood-case-sdp` | Bronze, Silver, validação e Gold do case; log de eventos em `eventos_pipeline` |
+| pipeline `ifood-case-sdp-testes` | mesmo código no schema de testes, com a configuração gravada pelos testes |
+| job `pipeline_sdp` | pouso e, se passar, atualização do pipeline; `max_concurrent_runs: 1` |
+| job `verificacao_sdp` | EXCEPT ALL SDP x lote nos dois sentidos e conferência das âncoras sobre a versão SDP (só leitura) |
+
 ## Execução (bundle)
 
-Os jobs, o schema e o Volume dos testes estão em `databricks.yml` (bundle, `engine: direct`, ambiente
-serverless `environment_version: "5"` com dependências fixadas). O workspace vem do perfil da CLI.
+Os jobs, os pipelines, os schemas e os Volumes estão em `databricks.yml` (bundle, `engine: direct`,
+ambiente serverless `environment_version: "5"` com dependências fixadas). O workspace vem do perfil da CLI.
 
 | Recurso | Função |
 |---|---|
@@ -99,6 +143,9 @@ databricks bundle deploy   --profile <perfil>
 databricks bundle run testes_cenarios    --profile <perfil>
 databricks bundle run pipeline_lote      --profile <perfil>
 databricks bundle run conferencia_aceite --profile <perfil>
+databricks bundle run pipeline_sdp       --profile <perfil>
+databricks bundle run verificacao_sdp    --profile <perfil>
+databricks bundle run testes_cenarios --params filtro=test_sdp --profile <perfil>   # só os testes SDP
 ```
 
 Os valores de referência da conferência (`validacao/conferir_aceite.py`) foram fornecidos de fora do
@@ -106,14 +153,16 @@ repositório, calculados em DuckDB sobre os arquivos de origem; a consulta não 
 A conferência compara o pipeline com esses números, mas não reproduz o cálculo deles. Ela também exige
 que a versão atual da Silver e da Gold seja a do último evento `publicada`.
 
-Para remover o que o bundle criou (jobs, schema e Volume de testes e arquivos do bundle no workspace):
+Para remover o que o bundle criou (jobs, pipelines, schemas e Volumes de testes e da versão SDP e
+arquivos do bundle no workspace):
 
 ```bash
 databricks bundle destroy --profile <perfil>
 ```
 
 O schema `workspace.ifood_case`, o Volume `landing` e as tabelas do case não pertencem ao bundle e
-não são apagados pelo `destroy`.
+não são apagados pelo `destroy`. Não verificado: o efeito do `destroy` sobre schemas que ainda têm
+tabelas e sobre as tabelas criadas pelos pipelines.
 
 ## Testes de cenário
 
@@ -121,3 +170,11 @@ Cada teste cria tabelas com sufixo único em `workspace.ifood_case_testes` e arq
 `/Volumes/workspace/ifood_case_testes/arquivos/execucao/<sufixo>`, e remove tudo ao final.
 O relatório JUnit fica em `/Volumes/workspace/ifood_case_testes/arquivos/resultados/pytest_<run_id>.xml`.
 A saída do job imprime `spark.version`. O caminho com Spark local (`requirements.txt`) não foi verificado.
+
+Testes SDP (`tests/test_sdp.py`): os unitários exercitam as funções de `src/sdp` em DataFrames pequenos.
+Os de ponta a ponta atualizam de verdade o pipeline `ifood-case-sdp-testes` pela API de pipelines
+(id recebido pelo job em `--pipeline-teste`): cinco meses pequenos comparados ao lote por EXCEPT ALL,
+segunda atualização sem mudança, correção aprovada, lote ausente, valor não inteiro e versão que volta
+a ser aprovada. As tabelas desse pipeline ficam em `workspace.ifood_case_testes`, com o sufixo de cada
+teste (a Bronze não aceita reinício), e continuam lá depois do teste: os testes não as apagam. Tabelas
+de datasets que saem da definição do pipeline também continuaram no schema.

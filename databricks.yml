@@ -6,10 +6,13 @@
 #   databricks bundle run testes_cenarios     --profile <perfil>
 #   databricks bundle run pipeline_lote       --profile <perfil>
 #   databricks bundle run conferencia_aceite  --profile <perfil>
+#   databricks bundle run pipeline_sdp        --profile <perfil>
+#   databricks bundle run verificacao_sdp     --profile <perfil>
 #   databricks bundle destroy  --profile <perfil>   # remove só o que o bundle criou
 #
 # O schema do case (workspace.ifood_case) e o Volume de landing não são gerenciados pelo
-# bundle; destroy não os apaga. O schema dos testes é gerenciado e é removido no destroy.
+# bundle; destroy não os apaga. Os schemas dos testes e da versão SDP (workspace.ifood_case_sdp)
+# são gerenciados e são removidos no destroy, com as tabelas dos pipelines.
 
 bundle:
   name: ifood-case
@@ -27,6 +30,10 @@ resources:
       catalog_name: workspace
       name: ifood_case_testes
       comment: Tabelas e arquivos temporários dos testes de cenário.
+    schema_sdp:
+      catalog_name: workspace
+      name: ifood_case_sdp
+      comment: Versão SDP do case (Auto Loader na Bronze, pipeline declarativo na Silver e na Gold).
 
   volumes:
     arquivos_testes:
@@ -34,15 +41,72 @@ resources:
       schema_name: ${resources.schemas.testes.name}
       name: arquivos
       volume_type: MANAGED
+    landing_sdp:
+      catalog_name: workspace
+      schema_name: ${resources.schemas.schema_sdp.name}
+      name: landing
+      volume_type: MANAGED
+      comment: Versões aprovadas pousadas pela tarefa de pouso; o Auto Loader lê daqui.
+    resultados_sdp:
+      catalog_name: workspace
+      schema_name: ${resources.schemas.schema_sdp.name}
+      name: resultados
+      volume_type: MANAGED
+      comment: Saídas da conferência e da comparação entre motores.
+
+  pipelines:
+    sdp:
+      name: ifood-case-sdp
+      catalog: workspace
+      schema: ${resources.schemas.schema_sdp.name}
+      serverless: true
+      development: false
+      continuous: false
+      channel: CURRENT
+      libraries:
+        - file:
+            path: ./src/sdp/definicao_pipeline.py
+      configuration:
+        ifood.raiz: ${workspace.file_path}
+        ifood.config: ${workspace.file_path}/config/sdp.json
+      event_log:
+        catalog: workspace
+        schema: ${resources.schemas.schema_sdp.name}
+        name: eventos_pipeline
+
+    # Mesmo código, outro schema e outra configuração, gravada pelos testes antes de cada
+    # atualização; cada teste usa nomes de tabela próprios (a Bronze não aceita reinício).
+    sdp_testes:
+      name: ifood-case-sdp-testes
+      catalog: workspace
+      schema: ${resources.schemas.testes.name}
+      serverless: true
+      development: true
+      continuous: false
+      channel: CURRENT
+      libraries:
+        - file:
+            path: ./src/sdp/definicao_pipeline.py
+      configuration:
+        ifood.raiz: ${workspace.file_path}
+        ifood.config: /Volumes/workspace/${resources.schemas.testes.name}/${resources.volumes.arquivos_testes.name}/sdp_e2e/config.json
+      event_log:
+        catalog: workspace
+        schema: ${resources.schemas.testes.name}
+        name: eventos_pipeline_sdp
 
   jobs:
     testes_cenarios:
       name: ifood-case-testes-cenarios
       max_concurrent_runs: 1
       timeout_seconds: 3600
+      parameters:
+        - name: filtro
+          default: ""
       tasks:
         - task_key: pytest_cenarios
           environment_key: testes
+          max_retries: 0  # sem isso o serverless repete a tarefa que falha (custo dobrado nos testes)
           spark_python_task:
             python_file: ./tests/executar_no_databricks.py
             parameters:
@@ -54,6 +118,10 @@ resources:
               - workspace.${resources.schemas.testes.name}
               - --junit
               - /Volumes/workspace/${resources.schemas.testes.name}/${resources.volumes.arquivos_testes.name}/resultados/pytest_{{job.run_id}}.xml
+              - --filtro
+              - "{{job.parameters.filtro}}"
+              - --pipeline-teste
+              - ${resources.pipelines.sdp_testes.id}
       environments:
         - environment_key: testes
           spec:
@@ -77,6 +145,73 @@ resources:
               - ${workspace.file_path}
       environments:
         - environment_key: pipeline
+          spec:
+            environment_version: "5"
+            dependencies:
+              - pyarrow==21.0.0
+
+    # Versão SDP: o pouso confere manifesto e hash e só então a atualização do pipeline roda.
+    # Qualquer bloqueio no pouso falha a tarefa e a atualização não é disparada.
+    pipeline_sdp:
+      name: ifood-case-pipeline-sdp
+      max_concurrent_runs: 1
+      timeout_seconds: 7200
+      tasks:
+        - task_key: pouso
+          environment_key: pouso
+          max_retries: 0
+          spark_python_task:
+            python_file: ./src/executar_pouso_sdp.py
+            parameters:
+              - --raiz
+              - ${workspace.file_path}
+        - task_key: atualizacao
+          max_retries: 0
+          depends_on:
+            - task_key: pouso
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sdp.id}
+            full_refresh: false
+      environments:
+        - environment_key: pouso
+          spec:
+            environment_version: "5"
+            dependencies:
+              - pyarrow==21.0.0
+
+    # Somente leitura: SDP x lote linha a linha e conferência da versão SDP com as âncoras.
+    verificacao_sdp:
+      name: ifood-case-verificacao-sdp
+      max_concurrent_runs: 1
+      timeout_seconds: 3600
+      tasks:
+        - task_key: comparacao_motores
+          environment_key: verificacao
+          max_retries: 0
+          spark_python_task:
+            python_file: ./validacao/comparar_motores.py
+            parameters:
+              - --raiz
+              - ${workspace.file_path}
+              - --saida
+              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.resultados_sdp.name}/comparacao_{{job.run_id}}.json
+        - task_key: conferencia_sdp
+          environment_key: verificacao
+          max_retries: 0
+          run_if: ALL_DONE
+          depends_on:
+            - task_key: comparacao_motores
+          spark_python_task:
+            python_file: ./validacao/conferir_aceite.py
+            parameters:
+              - --raiz
+              - ${workspace.file_path}
+              - --motor
+              - sdp
+              - --saida
+              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.resultados_sdp.name}/aceite_sdp_{{job.run_id}}.json
+      environments:
+        - environment_key: verificacao
           spec:
             environment_version: "5"
             dependencies:

@@ -192,14 +192,24 @@ def pousar_versao(entrada: EntradaManifesto, landing: str) -> ResultadoPouso:
 # ---------------------------------------------------------------- bronze
 
 
-def conformar_bronze(df: DataFrame) -> DataFrame:
-    """Leva o arquivo ao esquema da Bronze apenas com conversões sem perda.
+@dataclass(frozen=True)
+class ConversaoBronze:
+    destino: str  # coluna da Bronze
+    origem: str | None  # coluna no arquivo (None: ausente, vira NULL)
+    tipo: str
+    conferir_exatidao: bool  # inteiro que vira DOUBLE: exige |x| <= 2^53
 
-    Bloqueia: coluna não prevista, coluna obrigatória ausente, timestamp com fuso,
-    fracionário onde se espera inteiro e inteiro fora da faixa exata do DOUBLE.
+
+def planejar_conformacao(esquema: T.StructType, ignorar: tuple[str, ...] = ()) -> list[ConversaoBronze]:
+    """Decide, só pelo esquema do arquivo, como cada coluna chega à Bronze (sem ler dados).
+
+    Bloqueia: coluna não prevista, coluna obrigatória ausente, colunas que diferem só na caixa,
+    timestamp com fuso e fracionário onde se espera inteiro. Usado pelo lote e pelo SDP.
     """
     por_nome = {}
-    for campo in df.schema.fields:
+    for campo in esquema.fields:
+        if campo.name in ignorar:
+            continue
         chave = campo.name.lower()
         if chave in por_nome:
             raise PublicacaoBloqueada([f"colunas que diferem só na caixa: {campo.name}"])
@@ -209,19 +219,20 @@ def conformar_bronze(df: DataFrame) -> DataFrame:
     motivos = [f"coluna não prevista: {c.name}" for k, c in por_nome.items() if k not in previstas]
     motivos += [f"coluna obrigatória ausente: {c}" for c in COLUNAS_OBRIGATORIAS if c.lower() not in por_nome]
 
-    selecao, conferir_exatidao = [], []
+    plano = []
     for nome, tipo in COLUNAS_BRONZE.items():
         campo = por_nome.get(nome.lower())
         if campo is None:
-            selecao.append(F.lit(None).cast(tipo).alias(nome))
+            plano.append(ConversaoBronze(nome, None, tipo, False))
             continue
-        origem, col = campo.dataType, F.col(f"`{campo.name}`")
+        origem = campo.dataType
+        exatidao = False
         if tipo == "BIGINT" and isinstance(origem, _INTEIROS):
             pass
         elif tipo == "DOUBLE" and isinstance(origem, _FRACIONARIOS):
             pass
         elif tipo == "DOUBLE" and isinstance(origem, _INTEIROS):
-            conferir_exatidao.append(campo.name)
+            exatidao = True
         elif tipo == "TIMESTAMP_NTZ" and isinstance(origem, T.TimestampNTZType):
             pass
         elif tipo == "STRING" and isinstance(origem, T.StringType):
@@ -229,10 +240,25 @@ def conformar_bronze(df: DataFrame) -> DataFrame:
         else:
             motivos.append(f"tipo incompatível em {campo.name}: {origem.simpleString()} -> {tipo.lower()}")
             continue
-        selecao.append(col.cast(tipo).alias(nome))
+        plano.append(ConversaoBronze(nome, campo.name, tipo, exatidao))
 
     if motivos:
         raise PublicacaoBloqueada(motivos)
+    return plano
+
+
+def conformar_bronze(df: DataFrame) -> DataFrame:
+    """Leva o arquivo ao esquema da Bronze apenas com conversões sem perda.
+
+    Bloqueia: coluna não prevista, coluna obrigatória ausente, timestamp com fuso,
+    fracionário onde se espera inteiro e inteiro fora da faixa exata do DOUBLE.
+    """
+    plano = planejar_conformacao(df.schema)
+    selecao = [
+        (F.lit(None) if c.origem is None else F.col(f"`{c.origem}`")).cast(c.tipo).alias(c.destino)
+        for c in plano
+    ]
+    conferir_exatidao = [c.origem for c in plano if c.conferir_exatidao]
 
     if conferir_exatidao:
         contagens = df.agg(*[
