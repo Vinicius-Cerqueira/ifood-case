@@ -3,9 +3,9 @@
 Ingestão, disponibilização e análise das corridas Yellow da TLC de janeiro a maio de 2023,
 em PySpark + Delta no Databricks (Free Edition, serverless).
 
-> Estado: implementação em lote (principal) e versão SDP (comparativa) executadas nos cinco meses
-> reais; critérios de aceite conferidos nos dois motores; comparação linha a linha entre eles;
-> respostas às perguntas em `analysis/`.
+> Os dois motores processaram os cinco meses de dados reais. As conferências e as análises leem
+> as tabelas já publicadas. Os testes com dados pequenos exercitam também as travas de publicação
+> acrescentadas depois dessas cargas.
 
 ## Respostas
 
@@ -13,9 +13,16 @@ Fonte: `workspace.ifood_case.gold_corridas` na versão do último evento `public
 Saída completa, com premissas, contagens e conferências: [`analysis/saida/respostas.md`](analysis/saida/respostas.md).
 
 1. **Média de `total_amount` recebido por mês: US$ 90.120.269,65** (média dos cinco totais mensais,
-   por mês de embarque; valor exato 90.120.269,646).
+   por mês de embarque, valor exato 90.120.269,646). A pergunta pede o valor recebido em um mês, por
+   isso a unidade é US$ por mês. A leitura por corrida responderia a outra pergunta, o valor médio de
+   uma corrida: US$ 27,84 (450.601.348,23 / 16.186.282).
 2. **Média de `passenger_count` por hora de embarque em maio:** tabela abaixo; no mês, 1,3830
-   passageiro por corrida. Zero e nulo ficam fora da média e entram na cobertura.
+   passageiro por corrida considerada. Zeros e nulos entram só no denominador da cobertura, que vai de 89,50%
+   (04h) a 96,49% (20h). A diferença de cobertura, sozinha, não demonstra viés, mas limita a
+   generalização das médias por hora. Contando os zeros como zero passageiro e deixando os nulos fora,
+   a média de maio seria 1,3588.
+
+O job `analises` calcula os dois cenários de sensibilidade acima.
 
 | Hora | Média | Cobertura | | Hora | Média | Cobertura |
 |---:|---:|---:|---|---:|---:|---:|
@@ -83,11 +90,13 @@ src/sdp/                implementação comparativa (Auto Loader + Spark Declara
 src/executar_pipeline.py   ponto de entrada do job `pipeline_lote`
 src/executar_pouso_sdp.py  ponto de entrada da tarefa de pouso do job `pipeline_sdp`
 src/identidade.py       identidade do código impressa no início de cada tarefa Python dos jobs
+src/conferencia.py      registro dos critérios da conferência (grava o JSON e depois falha se divergir)
 tests/                  testes de cenário (pytest) com dados pequenos, dos dois motores
 validacao/              conferência dos critérios de aceite e comparação entre motores
                         (não alteram tabelas; gravam um JSON de resultado)
 analysis/respostas.sql  consultas das duas perguntas
 analysis/executar_analises.py  job `analises`: roda as consultas na versão publicada da Gold
+analysis/relatorio.py   formatação de respostas.md e conferência do SQL com o código
 analysis/saida/respostas.md    saída versionada do job `analises`
 databricks.yml          bundle: jobs, pipelines, schemas e Volumes
 ```
@@ -108,10 +117,14 @@ Decisões de projeto:
   (janeiro traz DOUBLE e INT64). DOUBLE com valor não inteiro (ex.: 1.5) bloqueia em vez de truncar.
   `passenger_count` é anulável e preserva zero e nulo.
 - **Janela:** embarques em [2023-01-01, 2023-06-01), atribuídos ao mês de embarque, não ao mês do arquivo.
-- **Sem deduplicação:** não há chave de corrida; linhas iguais são corridas distintas.
-- **Validação antes de publicar:** por (`arquivo_origem`, `sha256`), contagem e soma de `total_amount`
-  entre Bronze e Silver com o mesmo filtro; contagem da Bronze = `num_rows` do Parquet pousado; uma
-  única carga (`ingerido_em`) por lote. Lote ausente ou divergência bloqueia.
+- **Sem deduplicação:** preservamos todas as ocorrências da origem porque não há chave confirmada para
+  identificar a mesma corrida; duas linhas iguais continuam duas.
+- **Validação antes de publicar.** Por (`arquivo_origem`, `sha256`), a contagem e a soma de
+  `total_amount` devem coincidir na Bronze e na Silver do período. Nos dois motores, a contagem
+  total da Silver também precisa ser igual à contagem com embarque preenchido e dentro da janela.
+  Isso detecta até uma troca de data que preserva o valor e o total de linhas. A Bronze deve ter
+  uma única carga (`ingerido_em`) por lote e tantas linhas quanto o `num_rows` do Parquet pousado.
+  Lote ausente ou divergência bloqueia a publicação.
 - **Publicação:** o evento `validada` é gravado antes da Gold e é a intenção; o `publicada` só depois
   que a Gold foi escrita. A Gold lê a Silver na versão do último `validada`, não a mais recente.
 - **Falha parcial:** rejeições já detectadas são gravadas mesmo quando outro arquivo falha na mesma
@@ -149,7 +162,9 @@ O que a exploração dos dados mostrou e como entrou nas regras (números de
 
 ## Duas implementações
 
-Mesmo contrato, mesmas regras e mesmos testes; as saídas são comparadas com `EXCEPT ALL` nos dois sentidos.
+Mesmo contrato e mesmas regras; as saídas são comparadas com `EXCEPT ALL` nos dois sentidos. Os testes
+são diferentes por motor: `tests/test_cenarios.py` exercita o lote e `tests/test_sdp.py` exercita o SDP,
+com cenários de falha parecidos, mas não idênticos (seção Testes de cenário).
 
 1. **Principal, em lote (`src/batch/`):** job PySpark com Delta, fluxo da seção Arquitetura.
 2. **Comparativa, SDP (`src/sdp/`):** Auto Loader na Bronze e Spark Declarative Pipelines na Silver e
@@ -199,28 +214,30 @@ da Gold, entrando por UNION ALL (uma junção com a Silver vazia poderia ser eli
 `validacao_lotes` mostra o estado da última publicação: numa atualização que falha, ela continua com o
 conteúdo anterior, e o motivo da falha fica no log de eventos.
 
-**O que a comparação `EXCEPT ALL` prova:** nas tabelas comparadas (lote na versão do último
-`publicada`; SDP depois da última atualização), Bronze, Silver e Gold dos dois motores têm as mesmas
-linhas, com repetição, e os mesmos tipos. A Bronze e a Silver excluem só `ingerido_em`; a Gold compara
-as cinco colunas. As contagens são iguais e maiores que zero (16.186.386 na Bronze e 16.186.282 na
-Silver e na Gold), então o resultado (0, 0) não é uma comparação vazia.
+**Alcance da comparação.** O `EXCEPT ALL` nos dois sentidos comprovou a igualdade das linhas com
+suas repetições nesse recorte. Uma checagem separada comparou nomes, ordem e tipos das colunas.
+No lote, a comparação lê a Silver e a Gold na versão do último evento `publicada` e a Bronze
+na versão atual, pois o evento não registra sua versão. No SDP, lê as três tabelas depois da
+última atualização. A Bronze e a Silver excluem só `ingerido_em`. A comparação da Gold inclui
+as cinco colunas. As contagens são iguais e maiores que zero (16.186.386
+na Bronze e 16.186.282 na Silver e na Gold). O resultado (0, 0) vale para essas versões e colunas.
 
-**O que ela não prova:**
+**Limites da comparação**
 
-- Que as regras estão certas. O SDP reaproveita de `src/batch` a janela, o filtro de versões, as
-  colunas e a conformação de tipos; um erro nessa parte comum aparece igual nos dois lados. Quem confere
-  as regras contra uma fonte independente são as referências em DuckDB e os testes de cenário.
-- Os caminhos de falha (bloqueios, correção aprovada, lote ausente): ficam com os testes de cenário,
-  em dados pequenos, nos dois motores.
-- A idempotência SDP entre duas atualizações: ela é transitiva. As verificações depois de cada uma das
-  duas atualizações deram (0, 0) contra a mesma versão publicada do lote, e a Bronze não teve escrita
-  nova depois da primeira. Não há `EXCEPT ALL` direto entre as duas atualizações, como há no lote.
+- A igualdade não indica vantagem de custo ou desempenho. As durações são de relógio e não medimos DBU.
+- Um erro compartilhado pode produzir saídas iguais. O SDP reaproveita de `src/batch` a janela,
+  o filtro de versões, as colunas e a conformação de tipos. Os testes de cenário e a comparação
+  com os valores externos descritos abaixo verificam as regras por outros caminhos.
+- Os testes com dados pequenos cobrem bloqueios, correção aprovada e lote ausente.
+- A idempotência da Silver e da Gold no SDP foi verificada por transitividade. Cada uma das
+  duas atualizações deu (0, 0) contra a mesma versão 1 do lote. A Bronze não teve escrita nova
+  depois da primeira. Não houve `EXCEPT ALL` direto entre as duas atualizações do SDP.
 
 ## Resultados e critérios de aceite
 
 Última conferência: 2026-12-17, com a identidade do código
-`15e21605565d1eb28a15047044556e1726d9cfd45c43e4f97ccbaf2bc9859fe5` (seção Execução). Conferência do
-lote: 18 critérios, nenhum divergente. Conferência SDP: 17 critérios, nenhum divergente.
+`185c72c075950fe011aca0f613e3da6c657c04990534a897c76f2fd2b393af4a` (seção Execução). Conferência do
+lote: 20 critérios, nenhum divergente. Conferência SDP: 19 critérios, nenhum divergente.
 
 | Critério | Referência | Lote | SDP |
 |---|---|---|---|
@@ -234,16 +251,29 @@ lote: 18 critérios, nenhum divergente. Conferência SDP: 17 critérios, nenhum 
 | Maio: cobertura | 95,40% | 95,40% | 95,40% |
 | Hora de embarque no Spark = leitura pyarrow do arquivo, em vários fusos de sessão | igual | igual | igual |
 | Contrato da Gold (cinco colunas e tipos) | 5 colunas | igual | igual |
+| Versões aprovadas no manifesto = versões em que as referências foram calculadas | 5 hashes | iguais | iguais |
+| Silver e Gold publicadas: linhas fora da janela ou sem embarque | 0 | 0 e 0 | 0 e 0 |
 | SDP x lote, `EXCEPT ALL` nos dois sentidos (Bronze, Silver, Gold) | (0, 0) | — | (0, 0) nas três |
 
-Os critérios também conferem que a versão atual da Silver e da Gold do lote é a do último `publicada`,
-que cada lote tem uma única carga e que uma segunda execução não muda nada (Bronze sem linhas novas;
-no lote, Silver e Gold iguais por `EXCEPT ALL` entre as duas versões publicadas).
+A conferência compara as versões atuais da Silver e da Gold do lote com o último `publicada`.
+O histograma de embarque seleciona na Bronze os mesmos pares de arquivo e hash aprovado que
+o pyarrow lê no Volume. A Bronze retém também as versões substituídas.
+
+Para testar idempotência, usamos a primeira e a última execução da sequência final com entradas
+iguais. Sem um par comprovado, o JSON indica que a comparação não se aplica.
+
+- No lote, o evento `validada` identifica os pares de arquivo e hash. Conferimos a ausência de
+  novas escritas na Bronze e comparamos a Silver e a Gold publicadas por `EXCEPT ALL`.
+- No SDP, o log identifica os fluxos da Bronze, um por versão pousada. Esse teste vale apenas
+  para a ingestão. Reaprovar uma versão antiga pode manter os mesmos fluxos e mudar o manifesto
+  da Silver. A comparação das duas publicações reais de Silver e Gold está descrita acima.
 
 **Procedência das referências:** as oito primeiras linhas da tabela vêm de valores fornecidos de fora
 do repositório, calculados em DuckDB sobre os arquivos de origem; a consulta não faz parte do
 repositório. A conferência (`validacao/conferir_aceite.py`) compara o pipeline com esses números, mas
-não reproduz o cálculo deles. A hora de embarque é conferida dentro da própria conferência, lendo os
+não reproduz o cálculo deles. Os números ficam ligados aos hashes dos arquivos em que foram
+calculados (`REFERENCIA_VERSOES`): se o manifesto aprovar outra versão, o critério de versões diverge
+e as referências precisam ser recalculadas. A hora de embarque é conferida dentro da própria conferência, lendo os
 arquivos pousados com pyarrow. O job `analises` confere as consultas SQL com as funções de
 `src/batch/metricas.py`.
 
@@ -251,40 +281,63 @@ arquivos pousados com pyarrow. O job `analises` confere as consultas SQL com as 
 
 Os jobs, os pipelines, os schemas e os Volumes de testes e da versão SDP estão em `databricks.yml`
 (bundle, `engine: direct`, ambiente serverless `environment_version: "5"` com dependências fixadas).
-O workspace vem do perfil da CLI. O schema `workspace.ifood_case` e o Volume `landing` do lote não
-pertencem ao bundle e são criados uma vez antes da primeira execução:
+O workspace vem do perfil da CLI.
+
+**Pré-requisitos.** Esperados pelo código e pela configuração; não foram verificados numa conta sem
+privilégio de administrador (ver Limites conhecidos).
+
+- Catálogo `workspace` do Unity Catalog, usado neste ambiente. Os nomes `workspace.ifood_case`,
+  `workspace.ifood_case_sdp`, `workspace.ifood_case_testes` e `/Volumes/workspace/...` estão fixos em
+  `config/pipeline.json`, `config/sdp.json` e `databricks.yml`; outro catálogo exige trocar esses nomes.
+- O roteiro pressupõe a mesma identidade na implantação e na execução, com `USE CATALOG` e
+  `CREATE SCHEMA` em `workspace`, acesso ao diretório do bundle e permissão para criar e executar
+  jobs e pipelines serverless. Nos schemas do projeto, essa identidade precisa poder usar o schema,
+  criar tabelas, views materializadas e Volumes, consultar e gravar tabelas, ler e gravar nos
+  Volumes e administrar os objetos de teste que cria. O roteiro pressupõe que seja dona dos objetos.
+- Saída para a internet a partir do serverless, para baixar os arquivos da TLC (URLs em
+  `config/manifesto.json`).
+- CLI do Databricks com um perfil autenticado nesse workspace.
+
+O schema `workspace.ifood_case` e o Volume `landing` do lote (`config/pipeline.json` aponta para
+`/Volumes/workspace/ifood_case/landing`) não pertencem ao bundle e são criados uma vez, antes do
+primeiro deploy. Os schemas e Volumes de testes e da versão SDP são criados pelo `deploy`.
+Na raiz do repositório, substitua `<perfil>` pelo nome do perfil, sem os sinais de menor e maior.
+A sequência completa ainda não foi executada em um workspace vazio.
 
 ```bash
+# 1. schema e Volume do lote (fora do bundle; uma vez)
 databricks schemas create ifood_case workspace --profile <perfil>
 databricks volumes create workspace ifood_case landing MANAGED --profile <perfil>
-```
-
-| Recurso | Função |
-|---|---|
-| job `pipeline_lote` | executa o pipeline com `config/pipeline.json` no schema `workspace.ifood_case`; `max_concurrent_runs: 1` |
-| job `conferencia_aceite` | confere os critérios de aceite sobre as versões publicadas; não altera tabelas; grava um JSON de resultado em `landing/_conferencia/` |
-| job `pipeline_sdp` | pouso e, se passar, atualização do pipeline `ifood-case-sdp`; `max_concurrent_runs: 1` |
-| job `verificacao_sdp` | `EXCEPT ALL` SDP x lote nos dois sentidos e conferência das referências sobre a versão SDP; não altera tabelas; grava um JSON de resultado por tarefa no Volume `resultados` |
-| job `analises` | respostas às perguntas sobre a Gold do lote, na versão do último `publicada`; só leitura: não altera tabelas nem grava arquivos, a saída fica no log da tarefa |
-| job `testes_cenarios` | roda o pytest; `max_concurrent_runs: 1` |
-| pipeline `ifood-case-sdp` | Bronze, Silver, validação e Gold SDP; log de eventos em `eventos_pipeline` |
-| pipeline `ifood-case-sdp-testes` | mesmo código no schema de testes, com a configuração gravada pelos testes |
-| schema `workspace.ifood_case_sdp`, Volumes `landing` e `resultados` | tabelas do pipeline SDP, versões pousadas e saídas da verificação |
-| schema `workspace.ifood_case_testes`, Volume `arquivos` | tabelas e arquivos temporários dos testes, separados do case |
-
-Ordem de execução:
-
-```bash
+# 2. bundle: jobs, pipelines, schemas e Volumes de testes e da versão SDP
 databricks bundle validate --profile <perfil>
 databricks bundle deploy   --profile <perfil>
+# 3. jobs
 databricks bundle run testes_cenarios    --profile <perfil>
 databricks bundle run pipeline_lote      --profile <perfil>
 databricks bundle run conferencia_aceite --profile <perfil>
 databricks bundle run analises           --profile <perfil>
 databricks bundle run pipeline_sdp       --profile <perfil>
 databricks bundle run verificacao_sdp    --profile <perfil>
-databricks bundle run testes_cenarios --params filtro=test_sdp --profile <perfil>   # só os testes SDP
 ```
+
+Para executar apenas o grupo SDP, use `databricks bundle run testes_cenarios --params filtro=test_sdp --profile <perfil>` no lugar da bateria completa.
+
+Pelo código, com uma única execução de `pipeline_lote` e de `pipeline_sdp` os critérios de
+idempotência ficam como "não aplicável" no JSON da conferência (é preciso uma segunda execução com as
+mesmas entradas), e as conferências têm 16 critérios em vez de 20 (lote) e 19 (SDP).
+
+| Recurso | Função |
+|---|---|
+| job `pipeline_lote` | executa o pipeline com `config/pipeline.json` no schema `workspace.ifood_case`; `max_concurrent_runs: 1` |
+| job `conferencia_aceite` | confere os critérios de aceite sobre as versões publicadas; não altera tabelas; grava um JSON de resultado em `landing/_conferencia/` e, depois de gravá-lo, falha se algum critério divergir |
+| job `pipeline_sdp` | pouso e, se passar, atualização do pipeline `ifood-case-sdp`; `max_concurrent_runs: 1` |
+| job `verificacao_sdp` | `EXCEPT ALL` SDP x lote nos dois sentidos e conferência das referências sobre a versão SDP; não altera tabelas; grava um JSON de resultado por tarefa no Volume `resultados` e, depois de gravá-lo, a tarefa falha se houver divergência |
+| job `analises` | respostas às perguntas sobre a Gold do lote, na versão do último `publicada`; só leitura: não altera tabelas nem grava arquivos, a saída fica no log da tarefa |
+| job `testes_cenarios` | roda o pytest; `max_concurrent_runs: 1` |
+| pipeline `ifood-case-sdp` | Bronze, Silver, validação e Gold SDP; log de eventos em `eventos_pipeline` |
+| pipeline `ifood-case-sdp-testes` | mesmo código no schema de testes, com a configuração gravada pelos testes |
+| schema `workspace.ifood_case_sdp`, Volumes `landing` e `resultados` | tabelas do pipeline SDP, versões pousadas e saídas da verificação |
+| schema `workspace.ifood_case_testes`, Volume `arquivos` | tabelas e arquivos temporários dos testes, separados do case |
 
 `analysis/saida/respostas.md` é o trecho da saída do job `analises` entre as linhas
 `----- início de respostas.md -----` e `----- fim de respostas.md -----`, copiado sem edição.
@@ -296,7 +349,11 @@ tarefas que falharam nos testes.
 **Identidade do código.** Cada tarefa Python dos jobs imprime no início
 `identidade do código: sha256=<hash> arquivos=<n>`, calculada sobre os arquivos implantados (regra em
 `src/identidade.py`): os `.py`, `.sql` e `.json` de `analysis/`, `config/`, `src/`, `tests/` e
-`validacao/`, mais `databricks.yml`. README e outros `.md` ficam fora. Para conferir com um commit:
+`validacao/`, mais `databricks.yml`. Ficam fora o README e os outros `.md`, `requirements.txt` (os
+jobs não o usam; as dependências estão em `databricks.yml`), `.gitignore`, `.gitattributes` e
+`pytest.ini`. O `pytest.ini` é lido pelo pytest no job `testes_cenarios`; hoje só repete o que o
+executor já passa (`src` no caminho de importação e a pasta `tests`), mas uma mudança nele não muda a
+identidade. Para conferir com um commit:
 
 ```bash
 mkdir /tmp/ic && git archive <commit> | tar -x -C /tmp/ic && cd /tmp/ic
@@ -307,21 +364,32 @@ mkdir /tmp/ic && git archive <commit> | tar -x -C /tmp/ic && cd /tmp/ic
 O `--text` mantém cada linha no formato `<hash>  <caminho>`, que é o da regra. No Linux ele já é o
 padrão; no Git Bash do Windows, sem ele, o `sha256sum` marca as linhas com `*` e o resultado muda.
 
+**Limite da identidade.** O hash identifica os arquivos nas execuções que o imprimiram.
+As cargas reais ocorreram antes de ele existir. A Silver e a Gold do lote estão na versão 1
+(evento `publicada` de 2026-12-17 às 15:51 UTC). Depois das cargas, a conformação de tipos do lote
+foi refatorada e os dois motores passaram a verificar explicitamente a janela da Silver.
+Os testes de cenário exercitam o código atual. Nos dados reais, uma consulta confirmou que a
+Silver e a Gold publicadas só têm embarques preenchidos e dentro da janela. Não houve recarga
+para demonstrar a equivalência entre as versões do código. Assim, a identidade prova o código das
+execuções de hoje, não o código que gravou as tabelas: a Gold v1 foi publicada antes do commit
+`8ac2673`, e `src/batch/ingestao.py` mudou depois, em `3d1ef38`. A equivalência entre os dois vem do
+diff e da revisão da refatoração, não do hash.
+
 **Custo e efeito de uma nova execução:**
 
 | Job | Efeito |
 |---|---|
 | `pipeline_lote` | baixa de novo os cinco arquivos (cerca de 264 MB) para conferir os hashes; sem arquivo novo, não insere na Bronze nem toca o landing; cria Silver e Gold numa versão nova com o mesmo conteúdo e grava dois eventos em `controle_publicacoes` |
-| `pipeline_sdp` | o pouso baixa e confere de novo; a atualização não lê nada na Bronze e não recalcula a Silver (`MAINTENANCE_TYPE_NO_OP`), mas recalcula a validação e a Gold por inteiro (`COMPLETE_RECOMPUTE`), porque os lotes esperados vêm do manifesto como DataFrame fora do Delta (`INPUT_NOT_IN_DELTA`) |
-| `conferencia_aceite`, `verificacao_sdp` | só leem tabelas; gravam um JSON novo |
+| `pipeline_sdp` | O pouso volta a baixar e conferir os arquivos. Na segunda execução real, os fluxos da Bronze não gravaram linhas e a Silver ficou sem recálculo (`MAINTENANCE_TYPE_NO_OP`). A validação e a Gold tiveram recálculo integral (`COMPLETE_RECOMPUTE`). O log apontou `INPUT_NOT_IN_DELTA` e os lotes esperados vêm de um DataFrame criado a partir do manifesto. |
+| `conferencia_aceite`, `verificacao_sdp` | Leem tabelas e gravam um JSON por tarefa, um no lote e dois no SDP em caso de sucesso. |
 | `analises` | só lê |
 | `testes_cenarios` | cria tabelas e arquivos só em `ifood_case_testes`; atualiza o pipeline de testes |
 
-**Como desfazer.** Para remover o que o bundle criou (jobs, pipelines, schemas e Volumes de testes e
-da versão SDP, e os arquivos do bundle no workspace):
+**Como desfazer.** O `destroy` não foi executado neste case. Para remover o que o bundle criou (jobs,
+pipelines, schemas e Volumes de testes e da versão SDP, e os arquivos do bundle no workspace):
 
 ```bash
-databricks bundle destroy --profile <perfil>
+databricks bundle destroy --profile <perfil>   # não executado
 ```
 
 O schema `workspace.ifood_case`, o Volume `landing` e as tabelas do lote não pertencem ao bundle e não
@@ -332,7 +400,7 @@ depois `databricks volumes delete workspace.ifood_case.landing` e
 
 ## Testes de cenário
 
-Cada teste cria tabelas com sufixo único em `workspace.ifood_case_testes` e arquivos em
+Os cenários que usam tabelas persistentes criam nomes com sufixo único em `workspace.ifood_case_testes` e arquivos em
 `/Volumes/workspace/ifood_case_testes/arquivos/execucao/<sufixo>`. Os testes do lote e os unitários
 do SDP removem tudo ao final; os de ponta a ponta do SDP não removem as tabelas do pipeline (abaixo).
 O relatório JUnit fica em `/Volumes/workspace/ifood_case_testes/arquivos/resultados/pytest_<run_id>.xml`.
@@ -343,9 +411,14 @@ aprovação (e depois a soma sobe US$ 2), lote ausente, tipos de janeiro sem per
 embarque fora do mês do arquivo, correção de uma corrida de março no arquivo de abril, duas execuções
 com o mesmo resultado, falha de validação que preserva a Gold, carga duplicada, bordas da janela,
 fuso da sessão, arquivo indisponível na origem, rejeição gravada quando outro arquivo falha,
-divergência só na soma, landing corrompido e tabelas de controle só de inserção.
+divergência só na soma, landing corrompido, tabelas de controle só de inserção, Silver com linha fora
+da janela ou sem embarque (a validação bloqueia e a Gold anterior fica) e conferência depois de uma
+correção aprovada seguida de um reenvio sem mudança (histograma só das versões aprovadas; idempotência
+só entre execuções com as mesmas entradas).
 
-Testes SDP (`tests/test_sdp.py`): os unitários exercitam as funções de `src/sdp` em DataFrames pequenos.
+Testes SDP (`tests/test_sdp.py`): os unitários exercitam as funções de `src/sdp` em DataFrames pequenos,
+inclusive a validação com a Silver fora da janela e com embarque nulo. Uma troca de horário
+que mantém a contagem e a soma também precisa bloquear a Gold.
 Os de ponta a ponta atualizam de verdade o pipeline `ifood-case-sdp-testes` pela API de pipelines
 (id recebido pelo job em `--pipeline-teste`): cinco meses pequenos comparados ao lote por `EXCEPT ALL`,
 segunda atualização sem mudança, correção aprovada, lote ausente, valor não inteiro e versão que volta
@@ -355,7 +428,12 @@ lote ausente, enquanto a Gold mantém o conteúdo publicado. As tabelas desse pi
 lá depois do teste. Tabelas de datasets que saem da definição do pipeline também continuaram no schema.
 
 `tests/test_identidade.py` confere a regra da identidade do código numa árvore pequena, com o hash
-esperado calculado com `sha256sum`.
+esperado calculado com `sha256sum`. `tests/test_conferencia.py` confere que a conferência grava o JSON
+e depois termina com erro quando um critério diverge (um centavo na média), nos dois motores, e a
+escolha do par de execuções comparadas na idempotência. `tests/test_analises.py` roda
+`analysis/respostas.sql` numa Gold sintética com uma hora de maio só com zero e nulo: média
+"sem observações válidas", contagens e cobertura de 0% mantidas; um segundo caso acrescenta uma hora
+com passageiro informado.
 
 Limpeza (apagar só com aprovação; comandos não executados): as tabelas
 `workspace.ifood_case_testes.t<sufixo>_sdp_*` dos testes de ponta a ponta e os datasets que ficaram de
@@ -366,22 +444,27 @@ catálogo aceita remover, fora do pipeline, tabelas que o pipeline criou.
 
 ## Durações observadas
 
-Duração de cada execução do job (início ao fim), em 2026-12-17, com os cinco meses reais.
+Durações dos jobs em 2026-12-17, do início ao fim. A bateria usa dados sintéticos. Os demais jobs
+usam os cinco meses reais.
 
 | Job | Duração | Observação |
 |---|---|---|
 | `pipeline_lote`, 1ª execução | 1 min 24 s | pouso e carga dos cinco meses |
 | `pipeline_lote`, 2ª execução | 54 s | sem arquivo novo |
-| `conferencia_aceite` | 1 min 8 s a 1 min 18 s | |
+| `conferencia_aceite` | 1 min 8 s a 1 min 28 s | |
 | `pipeline_sdp`, 1ª execução | 2 min 27 s | atualização do pipeline: 102,6 s |
 | `pipeline_sdp`, 2ª execução | 1 min 55 s | sem arquivo novo; atualização: 70,2 s |
-| `verificacao_sdp` | 1 min 42 s a 1 min 55 s | |
-| `analises` | 26 s | |
-| `testes_cenarios`, bateria completa | 16 min 6 s | 35 testes, todos aprovados; o pytest mede 15 min 36 s |
+| `verificacao_sdp` | 1 min 42 s a 1 min 59 s | |
+| `analises` | 26 s a 2 min 56 s | a mais longa rodou junto com a bateria de testes; a causa da diferença não foi medida |
+| `testes_cenarios`, bateria completa | 21 min 13 s | 57 testes, todos aprovados; o pytest mede 18 min 41 s |
 
 ## Limites conhecidos
 
 - **DBU não medido.** As durações acima são de relógio; o consumo em DBU não foi medido.
+- **Roteiro a partir de um workspace vazio não executado.** O schema e o Volume do lote deste case
+  foram criados com os comandos da seção Execução (com um comentário a mais), mas a sequência completa
+  nunca foi executada num workspace limpo, e os pré-requisitos de privilégio não foram verificados numa
+  conta sem privilégio de administrador.
 - **Efeito do `destroy` não verificado** sobre schemas que ainda têm tabelas e sobre as tabelas criadas
   pelos pipelines.
 - **`requirements.txt` não testado localmente:** os testes rodam só no Databricks. O arquivo lista as
@@ -394,10 +477,10 @@ Duração de cada execução do job (início ao fim), em 2026-12-17, com os cinc
   gravar `versao_bronze` no evento `validada` e comparar versões, não horários.
 - **O pipeline SDP confia no nome do diretório pousado.** Ele registra um fluxo para cada diretório
   `sha256_*` do Volume `landing` do SDP e grava na Bronze o `sha256` tirado do nome, sem recalcular o
-  hash. Só a tarefa `pouso` grava nesse Volume; um arquivo copiado à mão entraria na Bronze com esse
-  rótulo, mas a Silver e a Gold não o leriam, porque filtram as versões aprovadas no manifesto. Menor
-  correção: o pouso grava um marcador (por exemplo, `_conferido` com o hash calculado) e o pipeline só
-  aceita diretórios com marcador coerente.
+  hash. O desenho pressupõe que só a tarefa `pouso` grave nesse Volume. O manifesto exclui versões
+  com rótulo não aprovado da Silver e da Gold, mas o nome de um diretório aprovado não comprova
+  a integridade dos bytes copiados por outro processo. A menor proteção adicional seria exigir um
+  marcador `_conferido` coerente com o hash calculado pelo pouso e restringir quem pode gravá-lo.
 - **Gold recalculada por inteiro.** No lote, cada execução reescreve Silver e Gold por desenho. No SDP,
   uma atualização sem arquivo novo recalcula a validação e a Gold por inteiro (cerca de 70 s nos cinco meses).
 - **Manifesto alterado entre as tarefas do `pipeline_sdp`.** O pouso e a atualização leem o manifesto
@@ -409,7 +492,11 @@ Duração de cada execução do job (início ao fim), em 2026-12-17, com os cinc
 Propostas, não implementadas; cada uma com o sinal que a justifica.
 
 - **Gold incremental por mês de embarque** quando a janela crescer e a reescrita integral passar do
-  tempo aceitável: medir a duração da atualização a cada mês novo.
+  tempo aceitável: medir a duração da atualização a cada mês novo. O ganho não foi medido; a reescrita
+  integral atual é a referência para essa medida.
+- **Identidade do código no evento `publicada`:** gravar o hash da identidade (e o número de arquivos)
+  no evento, para provar o código que gravou cada versão da Gold, não só o das execuções seguintes
+  (limite na seção Execução).
 - **Tabela de registro própria no SDP** se um consumidor precisar fixar uma versão da Gold SDP, como faz
   o `publicada` do lote.
 - **Outras frotas** (Green, FHV) se o negócio confirmar que "todos os táxis da frota" as inclui: mesmo
