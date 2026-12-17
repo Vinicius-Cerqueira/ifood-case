@@ -101,6 +101,11 @@ databricks bundle run pipeline_lote      --profile <perfil>
 databricks bundle run conferencia_aceite --profile <perfil>
 ```
 
+Os valores de referência da conferência (`validacao/conferir_aceite.py`) foram fornecidos de fora do
+repositório, calculados em DuckDB sobre os arquivos de origem; a consulta não faz parte do repositório.
+A conferência compara o pipeline com esses números, mas não reproduz o cálculo deles. Ela também exige
+que a versão atual da Silver e da Gold seja a do último evento `publicada`.
+
 Para remover o que o bundle criou (jobs, schema e Volume de testes e arquivos do bundle no workspace):
 
 ```bash

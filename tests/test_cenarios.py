@@ -264,6 +264,7 @@ def test_duas_execucoes_mesmo_resultado(spark, ambiente):
             corrida("2023-05-01 08:40:00", 2.0, passageiros=0),
             corrida("2023-05-02 08:05:00", 3.0, passageiros=None),
             corrida("2023-05-03 08:30:00", 4.0, passageiros=4),
+            corrida("2023-05-04 08:50:00", 0.0, passageiros=8),  # acima de 6 entra na média
             corrida("2023-05-03 17:00:00", 5.0, passageiros=1),
         ]),
     }
@@ -280,7 +281,7 @@ def test_duas_execucoes_mesmo_resultado(spark, ambiente):
                          f"SELECT * FROM {cfg.silver} VERSION AS OF {v_silver2}")
     assert sem_diferenca(spark, f"SELECT * FROM {cfg.gold} VERSION AS OF {v_gold1}",
                          f"SELECT * FROM {cfg.gold} VERSION AS OF {v_gold2}")
-    assert spark.table(cfg.gold).count() == 11
+    assert spark.table(cfg.gold).count() == 12
 
     assert totais(spark, cfg) == {
         "2023-01": Decimal("20"), "2023-02": Decimal("5"), "2023-03": Decimal("7.5"),
@@ -290,8 +291,8 @@ def test_duas_execucoes_mesmo_resultado(spark, ambiente):
 
     por_hora = [r.asDict() for r in passageiros_por_hora(spark.table(cfg.gold), date(2023, 5, 1), date(2023, 6, 1)).collect()]
     assert por_hora == [
-        {"hora": 8, "corridas": 4, "nulos": 1, "zeros": 1, "consideradas": 2,
-         "media_passageiros": 3.0, "cobertura": 0.5},
+        {"hora": 8, "corridas": 5, "nulos": 1, "zeros": 1, "consideradas": 3,
+         "media_passageiros": pytest.approx((2 + 4 + 8) / 3), "cobertura": pytest.approx(0.6)},
         {"hora": 17, "corridas": 1, "nulos": 0, "zeros": 0, "consideradas": 1,
          "media_passageiros": 1.0, "cobertura": 1.0},
     ]

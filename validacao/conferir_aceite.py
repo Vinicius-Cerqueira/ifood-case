@@ -5,9 +5,12 @@ Tarefa spark_python_task. Parâmetros:
   --config    configuração relativa à raiz (padrão: config/pipeline.json)
   --saida     arquivo JSON com o resultado completo (opcional, ex.: no Volume)
 
-Lê a Silver e a Gold nas versões do último evento 'publicada' do registro. Os valores de
-referência foram calculados de forma independente sobre os arquivos de origem. Nenhuma
-tabela é alterada.
+Lê a Silver e a Gold nas versões do último evento 'publicada' do registro. Nenhuma tabela
+é alterada.
+
+Procedência dos valores de REFERENCIA: foram fornecidos de fora do repositório, calculados em
+DuckDB sobre os arquivos de origem. A consulta que os produziu não faz parte do repositório,
+então este script confere o pipeline contra esses números, mas não reproduz o cálculo deles.
 """
 
 import argparse
@@ -34,6 +37,7 @@ from pyspark.sql import functions as F  # noqa: E402
 from batch.config import carregar_config, carregar_manifesto  # noqa: E402
 from batch.ingestao import caminho_versao  # noqa: E402
 from batch.metricas import passageiros_por_hora, totais_mensais  # noqa: E402
+from batch.silver import versao_atual  # noqa: E402
 
 REFERENCIA = {
     "linhas_arquivos": 16_186_386,
@@ -83,6 +87,13 @@ publicadas = [e for e in eventos if e["evento"] == "publicada"]
 ultima = publicadas[-1]
 silver = spark.sql(f"SELECT * FROM {cfg.silver} VERSION AS OF {ultima['versao_silver']}")
 gold = spark.sql(f"SELECT * FROM {cfg.gold} VERSION AS OF {ultima['versao_gold']}")
+
+# A versão atual das tabelas deve ser a do último 'publicada': uma escrita fora do pipeline,
+# ou uma Silver reescrita depois de uma validação que falhou, aparece aqui.
+atuais = {"silver": versao_atual(spark, cfg.silver), "gold": versao_atual(spark, cfg.gold)}
+detalhe("versoes_atuais", atuais)
+criterio("versão atual da Silver e da Gold = versões do último 'publicada'",
+         {"silver": ultima["versao_silver"], "gold": ultima["versao_gold"]}, atuais)
 
 # ------------------------------------------------------------ linhas por arquivo
 aprovadas = [(e.arquivo, e.sha256) for e in carregar_manifesto(cfg.manifesto)
