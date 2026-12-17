@@ -117,6 +117,11 @@ A Gold não lê `validacao_lotes`: numa atualização a falha de uma expectativa
 tabela, e a Gold leria o conteúdo anterior (aprovado). Por isso a validação está dentro da consulta
 da Gold, entrando por UNION ALL (uma junção com a Silver vazia poderia ser eliminada pelo otimizador).
 
+Custo de uma nova atualização sem arquivo novo: os fluxos da Bronze não leem nada e a Silver fica como
+está (`MAINTENANCE_TYPE_NO_OP` no log de eventos), mas a validação e a Gold são recalculadas por inteiro
+(`COMPLETE_RECOMPUTE`), porque os lotes esperados vêm do manifesto como DataFrame fora do Delta
+(`INPUT_NOT_IN_DELTA`). Nos cinco meses isso levou cerca de 70 s de atualização.
+
 | Recurso SDP | Função |
 |---|---|
 | schema `workspace.ifood_case_sdp`, Volumes `landing` e `resultados` | tabelas do pipeline, versões pousadas e saídas da verificação |
