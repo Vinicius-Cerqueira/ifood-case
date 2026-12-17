@@ -6,15 +6,20 @@ sem reutilizar código do pipeline para calculá-los.
 
 from __future__ import annotations
 
-import shutil
+import hashlib
+import urllib.error
 from datetime import date
 from decimal import Decimal
 
+import pyarrow.parquet as pq
 import pytest
 
+import batch.ingestao
+import batch.pipeline
 from batch.config import PublicacaoBloqueada
 from batch.metricas import media_mensal, passageiros_por_hora, totais_mensais
 from batch.pipeline import executar
+from batch.publicacao import publicar_gold
 from batch.silver import versao_atual
 from conftest import corrida
 
@@ -69,14 +74,26 @@ def test_arquivo_corrigido_bloqueia_ate_aprovacao(spark, ambiente):
     executar(spark, cfg)
     assert totais(spark, cfg) == {"2023-01": Decimal("17"), "2023-02": Decimal("5")}
     versao_gold = versao_atual(spark, cfg.gold)
+    hash_antigo = hashlib.sha256(jan.read_bytes()).hexdigest()
 
     # A origem publica uma correção: a tarifa de 10 passa a 12. O manifesto não mudou.
     ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 12.0),
                                corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    conteudo_novo = jan.read_bytes()
+    hash_novo = hashlib.sha256(conteudo_novo).hexdigest()
     with pytest.raises(PublicacaoBloqueada, match="yellow_tripdata_2023-01.parquet.*diverge"):
         executar(spark, cfg)
     assert versao_atual(spark, cfg.gold) == versao_gold
     assert totais(spark, cfg) == {"2023-01": Decimal("17"), "2023-02": Decimal("5")}
+    # A versão recusada não entra na Bronze; o evento fica no registro de rejeições.
+    jan_na_bronze = spark.table(cfg.bronze).where("arquivo_origem = 'yellow_tripdata_2023-01.parquet'")
+    assert [r[0] for r in jan_na_bronze.select("sha256").distinct().collect()] == [hash_antigo]
+    rejeicoes = [r.asDict() for r in spark.table(cfg.rejeicoes).collect()]
+    assert len(rejeicoes) == 1
+    r = rejeicoes[0]
+    assert (r["arquivo"], r["sha256_esperado"], r["sha256_recebido"], r["bytes"], r["status_manifesto"]) == (
+        "yellow_tripdata_2023-01.parquet", hash_antigo, hash_novo, len(conteudo_novo), "aprovado")
+    assert r["url"].endswith("yellow_tripdata_2023-01.parquet") and r["detectado_em"] is not None
 
     # Revisão humana aprova a nova versão no manifesto.
     ambiente.manifestar({"2023-01": jan, "2023-02": fev})
@@ -94,7 +111,8 @@ def test_arquivo_corrigido_bloqueia_ate_aprovacao(spark, ambiente):
 def test_lote_ausente_bloqueia(spark, ambiente):
     cfg = ambiente.config("2023-01-01", "2023-04-01")
     jan = ambiente.fonte("2023-01", [corrida("2023-01-10 08:00:00", 10.0)], estilo="janeiro")
-    fev = ambiente.fonte("2023-02", [corrida("2023-02-10 08:00:00", 20.0)])
+    # Fevereiro = 50: média correta 30; a média só dos meses presentes daria 20.
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-10 08:00:00", 50.0)])
     mar = ambiente.fonte("2023-03", [corrida("2023-03-10 08:00:00", 30.0)])
 
     # Primeira execução já sem fevereiro no manifesto: nada é publicado.
@@ -105,7 +123,7 @@ def test_lote_ausente_bloqueia(spark, ambiente):
 
     ambiente.manifestar({"2023-01": jan, "2023-02": fev, "2023-03": mar})
     executar(spark, cfg)
-    assert media_mensal(spark.table(cfg.gold), cfg) == Decimal("20")
+    assert media_mensal(spark.table(cfg.gold), cfg) == Decimal("30")
     versao_gold = versao_atual(spark, cfg.gold)
 
     # Fevereiro some do manifesto depois de publicado: bloqueia e a Gold não muda.
@@ -117,7 +135,11 @@ def test_lote_ausente_bloqueia(spark, ambiente):
     with pytest.raises(PublicacaoBloqueada, match="2023-02.parquet: versão com status 'pendente'"):
         executar(spark, cfg)
     assert versao_atual(spark, cfg.gold) == versao_gold
-    assert media_mensal(spark.table(cfg.gold), cfg) == Decimal("20")
+    assert media_mensal(spark.table(cfg.gold), cfg) == Decimal("30")
+    hash_fev = hashlib.sha256(fev.read_bytes()).hexdigest()
+    assert [(r["arquivo"], r["status_manifesto"], r["sha256_esperado"], r["sha256_recebido"])
+            for r in spark.table(cfg.rejeicoes).collect()] == [
+        ("yellow_tripdata_2023-02.parquet", "pendente", hash_fev, hash_fev)]
 
     # A métrica também recusa uma camada de consumo sem um dos meses.
     sem_fevereiro = spark.table(cfg.gold).where("month(tpep_pickup_datetime) <> 2")
@@ -266,3 +288,176 @@ def test_duas_execucoes_mesmo_resultado(spark, ambiente):
         {"hora": 17, "corridas": 1, "nulos": 0, "zeros": 0, "consideradas": 1,
          "media_passageiros": 1.0, "cobertura": 1.0},
     ]
+
+
+# 8. Falha de validação: bloqueia e a Gold continua na versão registrada -------------------
+
+
+def test_falha_de_validacao_preserva_gold(spark, ambiente, monkeypatch):
+    cfg = ambiente.config("2023-01-01", "2023-03-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0),
+                                     corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-05 10:00:00", 5.0)])
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})
+    executar(spark, cfg)
+    versao_gold = versao_atual(spark, cfg.gold)
+    versao_registrada = versao_atual(spark, cfg.silver)
+
+    original = batch.pipeline.reconstruir_silver
+
+    def silver_com_uma_linha_a_menos(spark_, cfg_, aprovadas):
+        original(spark_, cfg_, aprovadas)
+        spark_.sql(f"DELETE FROM {cfg_.silver} WHERE total_amount = 7.0")
+        return versao_atual(spark_, cfg_.silver)
+
+    monkeypatch.setattr(batch.pipeline, "reconstruir_silver", silver_com_uma_linha_a_menos)
+    with pytest.raises(PublicacaoBloqueada, match="divergência no lote yellow_tripdata_2023-01.parquet"):
+        executar(spark, cfg)
+    monkeypatch.undo()
+
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("17"), "2023-02": Decimal("5")}
+    eventos = [r["evento"] for r in spark.table(cfg.publicacoes).orderBy("registrado_em").collect()]
+    assert eventos == ["validada", "publicada"]  # nada novo registrado
+    # A Silver mais recente está errada (janeiro = 10) ...
+    ultima = spark.table(cfg.silver).where("arquivo_origem = 'yellow_tripdata_2023-01.parquet'")
+    assert ultima.selectExpr("sum(total_amount)").first()[0] == 10.0
+    assert versao_atual(spark, cfg.silver) > versao_registrada
+    # ... mas republicar lê a versão registrada, não a mais recente.
+    versao_lida, _ = publicar_gold(spark, cfg)
+    assert versao_lida == versao_registrada
+    assert totais(spark, cfg) == {"2023-01": Decimal("17"), "2023-02": Decimal("5")}
+
+
+# 9. Carga duplicada na Bronze (corrida entre execuções) é detectada ------------------------
+
+
+def test_carga_duplicada_na_bronze_bloqueia(spark, ambiente, monkeypatch):
+    cfg = ambiente.config("2023-01-01", "2023-02-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0),
+                                     corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    ambiente.manifestar({"2023-01": jan})
+    executar(spark, cfg)
+    versao_gold = versao_atual(spark, cfg.gold)
+
+    # Simula duas execuções que conferiram a Bronze antes de qualquer uma inserir.
+    monkeypatch.setattr(batch.ingestao, "versao_na_bronze", lambda *a, **k: False)
+    with pytest.raises(PublicacaoBloqueada) as erro:
+        executar(spark, cfg)
+    monkeypatch.undo()
+
+    mensagem = str(erro.value)
+    assert "com 2 cargas na Bronze; esperado 1" in mensagem
+    assert "Bronze tem 4 linhas, arquivo pousado tem 2 (metadados do Parquet)" in mensagem
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("17")}
+    # Limitação documentada: a Bronze só aceita inserções; a duplicata fica e exige correção manual.
+    assert spark.table(cfg.bronze).count() == 4
+
+
+# 10. Janela completa: bordas e unificação de airport_fee por valor -------------------------
+
+
+def test_bordas_da_janela_e_airport_fee(spark, ambiente):
+    cfg = ambiente.config("2023-01-01", "2023-06-01")
+    fontes = {
+        "2023-01": ambiente.fonte("2023-01", [
+            corrida("2023-01-01 00:00:00", 1.0, taxa_aeroporto=1.25),     # borda inicial: entra
+            corrida("2022-12-31 23:59:59", 100.0, taxa_aeroporto=1.25),   # antes do início: fora
+            corrida("2023-01-15 12:00:00", 2.0, taxa_aeroporto=1.25),
+        ], estilo="janeiro"),
+        "2023-02": ambiente.fonte("2023-02", [corrida("2023-02-15 12:00:00", 3.0, taxa_aeroporto=2.5)]),
+        "2023-03": ambiente.fonte("2023-03", [corrida("2023-03-15 12:00:00", 4.0, taxa_aeroporto=0.75)]),
+        "2023-04": ambiente.fonte("2023-04", [corrida("2023-04-15 12:00:00", 5.0, taxa_aeroporto=1.75)]),
+        "2023-05": ambiente.fonte("2023-05", [
+            corrida("2023-05-31 23:59:59", 6.0, taxa_aeroporto=3.5),      # último segundo: entra
+            corrida("2023-06-01 00:00:00", 200.0, taxa_aeroporto=3.5),    # fim exclusivo: fora
+        ]),
+    }
+    ambiente.manifestar(fontes)
+
+    # As duas grafias existem de fato nos arquivos de origem.
+    assert "airport_fee" in pq.read_schema(fontes["2023-01"]).names
+    for mes in ("2023-02", "2023-03", "2023-04", "2023-05"):
+        assert "Airport_fee" in pq.read_schema(fontes[mes]).names
+
+    executar(spark, cfg)
+
+    assert totais(spark, cfg) == {
+        "2023-01": Decimal("3"), "2023-02": Decimal("3"), "2023-03": Decimal("4"),
+        "2023-04": Decimal("5"), "2023-05": Decimal("6"),
+    }
+    assert media_mensal(spark.table(cfg.gold), cfg) == Decimal("4.2")
+    assert spark.table(cfg.gold).count() == 6
+    pickups = sorted(r[0] for r in spark.table(cfg.gold).selectExpr("CAST(tpep_pickup_datetime AS STRING)").collect())
+    assert pickups[0] == "2023-01-01 00:00:00" and pickups[-1] == "2023-05-31 23:59:59"
+
+    taxas = {(r["arquivo_origem"], r["airport_fee"])
+             for r in spark.table(cfg.silver).select("arquivo_origem", "airport_fee").collect()}
+    assert taxas == {
+        ("yellow_tripdata_2023-01.parquet", 1.25), ("yellow_tripdata_2023-02.parquet", 2.5),
+        ("yellow_tripdata_2023-03.parquet", 0.75), ("yellow_tripdata_2023-04.parquet", 1.75),
+        ("yellow_tripdata_2023-05.parquet", 3.5),
+    }
+    assert [c for c in spark.table(cfg.silver).columns if c.lower() == "airport_fee"] == ["airport_fee"]
+
+
+# 11. Fuso da sessão não altera o horário de embarque ---------------------------------------
+
+
+def test_fuso_da_sessao_nao_altera_horarios(spark, ambiente):
+    cfg = ambiente.config("2023-03-01", "2023-04-01")
+    mar = ambiente.fonte("2023-03", [
+        corrida("2023-03-01 00:00:00", 1.0),
+        corrida("2023-03-12 02:30:00", 2.0),  # horário inexistente em Nova York (início do horário de verão)
+        corrida("2023-03-31 23:59:59", 3.0),
+    ])
+    ambiente.manifestar({"2023-03": mar})
+
+    anterior = spark.conf.get("spark.sql.session.timeZone")
+    spark.conf.set("spark.sql.session.timeZone", "America/New_York")
+    try:
+        assert spark.conf.get("spark.sql.session.timeZone") == "America/New_York"
+        executar(spark, cfg)
+        linhas = spark.sql(
+            f"SELECT CAST(tpep_pickup_datetime AS STRING) AS p, hour(tpep_pickup_datetime) AS h "
+            f"FROM {cfg.gold} ORDER BY p"
+        ).collect()
+        assert [tuple(r) for r in linhas] == [
+            ("2023-03-01 00:00:00", 0), ("2023-03-12 02:30:00", 2), ("2023-03-31 23:59:59", 23),
+        ]
+        assert totais(spark, cfg) == {"2023-03": Decimal("6")}
+        horas = [r["hora"] for r in passageiros_por_hora(spark.table(cfg.gold), date(2023, 3, 1), date(2023, 4, 1)).collect()]
+        assert horas == [0, 2, 23]
+    finally:
+        spark.conf.set("spark.sql.session.timeZone", anterior)
+
+
+# 12. Arquivo indisponível na origem é lote ausente -----------------------------------------
+
+
+@pytest.mark.parametrize("falha", ["http", "rede"])
+def test_arquivo_indisponivel_na_origem_bloqueia(spark, ambiente, monkeypatch, falha):
+    cfg = ambiente.config("2023-01-01", "2023-04-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-10 08:00:00", 10.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-10 08:00:00", 50.0)])
+    mar = ambiente.fonte("2023-03", [corrida("2023-03-10 08:00:00", 30.0)])
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev, "2023-03": mar})
+
+    original = batch.ingestao.urllib.request.urlopen
+
+    def urlopen_sem_fevereiro(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, "full_url") else req
+        if url.endswith("yellow_tripdata_2023-02.parquet"):
+            if falha == "http":
+                raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            raise urllib.error.URLError("conexão recusada")
+        return original(req, *args, **kwargs)
+
+    monkeypatch.setattr(batch.ingestao.urllib.request, "urlopen", urlopen_sem_fevereiro)
+    with pytest.raises(PublicacaoBloqueada,
+                       match="yellow_tripdata_2023-02.parquet: lote ausente: indisponível na origem"):
+        executar(spark, cfg)
+    monkeypatch.undo()
+    assert not spark.catalog.tableExists(cfg.silver)
+    assert not spark.catalog.tableExists(cfg.gold)

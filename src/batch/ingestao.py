@@ -5,10 +5,15 @@ Fluxo por arquivo:
 2. compara tamanho e hash com o manifesto;
 3. hash aprovado: move para um caminho próprio da versão (o hash faz parte do caminho)
    e insere na Bronze, se aquela versão ainda não estiver lá;
-4. hash não aprovado: delega a `tratar_hash_nao_aprovado` (ponto de decisão isolado).
+4. hash não aprovado (divergente ou pendente): o arquivo fica fora da Bronze, o evento vai
+   para um registro só de inserções e a publicação é bloqueada;
+5. arquivo indisponível na origem: tratado como lote ausente (bloqueia).
 
 A Bronze só recebe inserções (tabela com delta.appendOnly=true). Reenviar um arquivo
 idêntico não insere nada, porque a chave (arquivo_origem, sha256) já existe.
+
+A Bronze é conformada (tipos sem perda e nome único airport_fee); a cópia fiel à origem é
+o arquivo pousado no Volume.
 """
 
 from __future__ import annotations
@@ -17,10 +22,12 @@ import hashlib
 import logging
 import os
 import shutil
+import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass
 
+import pyarrow.parquet as pq
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -73,6 +80,8 @@ class ResultadoPouso:
     bytes_obtidos: int
     caminho: str | None  # caminho da versão no landing; None quando bloqueado
     bloqueio: str | None = None
+    linhas_arquivo: int | None = None  # num_rows dos metadados do Parquet pousado
+    rejeicao: dict | None = None  # evento de hash não aprovado, para o registro
 
 
 # ---------------------------------------------------------------- landing
@@ -109,14 +118,10 @@ def baixar_com_hash(url: str, destino: str, timeout: int = 300) -> tuple[int, st
 
 def tratar_hash_nao_aprovado(entrada: EntradaManifesto, sha256_obtido: str, bytes_obtidos: int,
                              caminho_tmp: str) -> ResultadoPouso:
-    """PONTO DE DECISÃO PENDENTE: destino de um arquivo cujo hash não está aprovado.
+    """Arquivo cujo hash não está aprovado (divergente ou pendente) fica fora da Bronze.
 
-    Alternativas em avaliação:
-      (a) pousar e inserir na Bronze em caminho próprio, com a publicação bloqueada;
-      (b) manter fora da Bronze até a aprovação.
-    Comportamento provisório: não grava nada (descarta o temporário) e bloqueia a
-    publicação. Em ambas as alternativas a publicação fica bloqueada; elas diferem
-    apenas no conteúdo da Bronze enquanto a aprovação não acontece.
+    Descarta o temporário, bloqueia a publicação e devolve o evento para o registro de
+    rejeições. Nada na Bronze, Silver ou Gold muda por causa dele.
     """
     if os.path.exists(caminho_tmp):
         os.remove(caminho_tmp)
@@ -127,14 +132,42 @@ def tratar_hash_nao_aprovado(entrada: EntradaManifesto, sha256_obtido: str, byte
         motivo = (f"{entrada.arquivo}: hash obtido {sha256_obtido} ({bytes_obtidos} bytes) diverge do "
                   f"aprovado {entrada.sha256} ({entrada.bytes} bytes); aguarda aprovação da nova versão")
     log.warning(motivo)
-    return ResultadoPouso(entrada.arquivo, sha256_obtido, bytes_obtidos, None, motivo)
+    rejeicao = {
+        "arquivo": entrada.arquivo,
+        "url": entrada.url,
+        "sha256_esperado": entrada.sha256,
+        "sha256_recebido": sha256_obtido,
+        "bytes": bytes_obtidos,
+        "status_manifesto": entrada.status,
+    }
+    return ResultadoPouso(entrada.arquivo, sha256_obtido, bytes_obtidos, None, motivo, rejeicao=rejeicao)
+
+
+def registrar_rejeicoes(spark: SparkSession, tabela: str, rejeicoes: list[dict]) -> None:
+    """Registro só de inserções dos arquivos recusados. Não alimenta Silver nem Gold."""
+    spark.sql(
+        f"CREATE TABLE IF NOT EXISTS {tabela} (arquivo STRING, url STRING, sha256_esperado STRING, "
+        "sha256_recebido STRING, bytes BIGINT, status_manifesto STRING, detectado_em TIMESTAMP) "
+        "USING DELTA TBLPROPERTIES ('delta.appendOnly' = 'true')"
+    )
+    esquema = ("arquivo STRING, url STRING, sha256_esperado STRING, sha256_recebido STRING, "
+               "bytes BIGINT, status_manifesto STRING")
+    colunas = ["arquivo", "url", "sha256_esperado", "sha256_recebido", "bytes", "status_manifesto"]
+    (spark.createDataFrame([tuple(r[c] for c in colunas) for r in rejeicoes], esquema)
+     .withColumn("detectado_em", F.current_timestamp())
+     .write.mode("append").saveAsTable(tabela))
 
 
 def pousar_versao(entrada: EntradaManifesto, landing: str) -> ResultadoPouso:
     """Baixa o arquivo, confere com o manifesto e guarda a versão aprovada em caminho próprio."""
     tmp = f"{landing}/_tmp/{uuid.uuid4().hex}.part"
     try:
-        n_bytes, sha = baixar_com_hash(entrada.url, tmp)
+        try:
+            n_bytes, sha = baixar_com_hash(entrada.url, tmp)
+        except urllib.error.URLError as erro:  # inclui HTTPError
+            motivo = f"{entrada.arquivo}: lote ausente: indisponível na origem ({entrada.url}): {erro}"
+            log.warning(motivo)
+            return ResultadoPouso(entrada.arquivo, "", 0, None, motivo)
         confere = entrada.aprovado and sha == entrada.sha256 and entrada.bytes in (None, n_bytes)
         if not confere:
             return tratar_hash_nao_aprovado(entrada, sha, n_bytes, tmp)
@@ -148,7 +181,8 @@ def pousar_versao(entrada: EntradaManifesto, landing: str) -> ResultadoPouso:
         else:
             os.makedirs(os.path.dirname(destino), exist_ok=True)
             shutil.move(tmp, destino)
-        return ResultadoPouso(entrada.arquivo, sha, n_bytes, destino)
+        linhas = pq.ParquetFile(destino).metadata.num_rows
+        return ResultadoPouso(entrada.arquivo, sha, n_bytes, destino, linhas_arquivo=linhas)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -229,7 +263,12 @@ def versao_na_bronze(spark: SparkSession, tabela: str, arquivo: str, sha256: str
 
 
 def ingerir_bronze(spark: SparkSession, cfg: Config, arquivo: str, sha256: str, caminho: str) -> bool:
-    """Insere a versão na Bronze. Retorna False quando ela já existia (nada inserido)."""
+    """Insere a versão na Bronze. Retorna False quando ela já existia (nada inserido).
+
+    Conferir e inserir não é atômico: duas execuções simultâneas podem inserir o mesmo lote.
+    O job usa max_concurrent_runs=1 e a validação de publicação detecta a duplicata
+    (contagem diferente do num_rows do Parquet ou mais de um ingerido_em no lote).
+    """
     garantir_tabela_bronze(spark, cfg.bronze)
     if versao_na_bronze(spark, cfg.bronze, arquivo, sha256):
         log.info("Bronze já contém %s (%s); nada inserido", arquivo, sha256)

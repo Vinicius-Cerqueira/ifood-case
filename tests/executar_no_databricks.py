@@ -25,7 +25,13 @@ os.environ["IFOOD_TESTE_SCHEMA"] = args.schema
 os.chdir(args.raiz)
 sys.path.insert(0, os.path.join(args.raiz, "src"))
 
+import pyspark  # noqa: E402
 import pytest  # noqa: E402
+from pyspark.sql import SparkSession  # noqa: E402
+
+print(f"spark.version={SparkSession.builder.getOrCreate().version}")
+print(f"pyspark.__version__={pyspark.__version__}")
+print(f"python={sys.version.split()[0]} pytest={pytest.__version__}")
 
 codigo = pytest.main(["-v", "-rA", "-p", "no:cacheprovider", f"--junitxml={args.junit}", "tests"])
 print(f"pytest terminou com código {int(codigo)}")

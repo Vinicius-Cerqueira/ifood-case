@@ -46,6 +46,7 @@ class Config:
     silver: str
     gold: str
     publicacoes: str
+    rejeicoes: str
     inicio: date
     fim: date
     prefixo_arquivo: str = "yellow_tripdata_"
@@ -79,6 +80,7 @@ def carregar_config(caminho: str | Path, raiz: str | Path | None = None) -> Conf
         silver=tabelas["silver"],
         gold=tabelas["gold"],
         publicacoes=tabelas["publicacoes"],
+        rejeicoes=tabelas["rejeicoes"],
         inicio=date.fromisoformat(dados["janela"]["inicio"]),
         fim=date.fromisoformat(dados["janela"]["fim"]),
         prefixo_arquivo=dados.get("prefixo_arquivo", "yellow_tripdata_"),

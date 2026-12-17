@@ -46,7 +46,7 @@ def spark():
 # ------------------------------------------------------------------ dados
 
 
-def corrida(pickup: str, total: float, passageiros=1, vendor=1, ratecode=1) -> dict:
+def corrida(pickup: str, total: float, passageiros=1, vendor=1, ratecode=1, taxa_aeroporto=0.0) -> dict:
     inicio = datetime.fromisoformat(pickup)
     return {
         "VendorID": vendor,
@@ -58,7 +58,7 @@ def corrida(pickup: str, total: float, passageiros=1, vendor=1, ratecode=1) -> d
         "DOLocationID": 236,
         "payment_type": 1,
         "total_amount": total,
-        "airport_fee": 0.0,
+        "airport_fee": taxa_aeroporto,  # gravado como airport_fee ou Airport_fee conforme o estilo
     }
 
 
@@ -94,7 +94,7 @@ class Ambiente:
         self.manifesto = self.base / "manifesto.json"
 
     def config(self, inicio: str, fim: str) -> Config:
-        nomes = {c: f"{self.schema}.t{self.sufixo}_{c}" for c in ("bronze", "silver", "gold", "publicacoes")}
+        nomes = {c: f"{self.schema}.t{self.sufixo}_{c}" for c in ("bronze", "silver", "gold", "publicacoes", "rejeicoes")}
         self.tabelas_criadas = list(nomes.values())
         return Config(
             manifesto=str(self.manifesto), landing=str(self.base / "landing"),

@@ -7,6 +7,7 @@
     "bronze": "workspace.ifood_case.bronze_corridas",
     "silver": "workspace.ifood_case.silver_corridas",
     "gold": "workspace.ifood_case.gold_corridas",
-    "publicacoes": "workspace.ifood_case.controle_publicacoes"
+    "publicacoes": "workspace.ifood_case.controle_publicacoes",
+    "rejeicoes": "workspace.ifood_case.controle_rejeicoes"
   }
 }
