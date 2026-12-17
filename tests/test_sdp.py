@@ -142,6 +142,7 @@ BRONZE = [
     _l(FEV, H2, "2023-02-05 10:00:00", 5.0),
 ]
 ESPERADOS = [tr.LoteEsperado(JAN, H1, f"/l/{JAN}", 3), tr.LoteEsperado(FEV, H2, f"/l/{FEV}", 1)]
+SEM_EMBARQUE = (JAN, H1, 1, 1, 7.0, None, None, CARGA)  # embarque nulo: fora da janela
 
 
 def _janela(linhas):
@@ -179,6 +180,15 @@ CASOS_VALIDACAO = {
     ),
     "contagem_diverge": (
         BRONZE, [l for l in _janela(BRONZE) if l[4] != 7.0], ESPERADOS,
+        {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
+    ),
+    # Paridade com o lote: linha da Silver fora da janela ou sem embarque reprova o lote.
+    "silver_sem_filtro_de_janela": (
+        BRONZE, BRONZE, ESPERADOS, {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
+    ),
+    "silver_com_embarque_nulo": (
+        BRONZE + [SEM_EMBARQUE], _janela(BRONZE) + [SEM_EMBARQUE],
+        [tr.LoteEsperado(JAN, H1, f"/l/{JAN}", 4), ESPERADOS[1]],
         {(JAN, H1): ["contagem_bronze_silver", "soma_bronze_silver"]},
     ),
 }

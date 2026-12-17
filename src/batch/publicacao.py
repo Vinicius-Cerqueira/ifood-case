@@ -2,9 +2,14 @@
 
 A validação agrupa por (arquivo_origem, sha256): agrupar só por arquivo deixaria uma
 versão antiga e a corrigida passarem juntas. Por lote, confere:
-- Bronze x Silver com o mesmo filtro de janela: contagem e soma exata (DECIMAL) de total_amount;
+- Silver inteira na janela: toda linha com embarque não nulo e dentro de [inicio, fim). Sem
+  isso, reaplicar o filtro nos dois lados esconderia uma linha a mais fora da janela, e a Gold
+  publicaria a Silver inteira;
+- Bronze na janela x Silver: contagem e soma exata (DECIMAL) de total_amount;
 - Bronze x arquivo pousado: contagem total igual ao num_rows dos metadados do Parquet;
 - Bronze com uma única carga (um só ingerido_em) por lote.
+Paridade com o SDP (sdp.transformacoes.validacao_por_lote): lá a Silver é agregada inteira
+contra a Bronze na janela, e as mesmas linhas reprovam a contagem e a soma.
 
 Registro em `publicacoes` (só inserções), em dois eventos:
 - `validada`: intenção de publicar a versão da Silver que passou na validação;
@@ -29,6 +34,7 @@ SOMA = "DECIMAL(38,6)"
 
 
 def _agregar(df: DataFrame, cfg: Config) -> dict[tuple[str, str], dict]:
+    """Por lote: linhas_total; linhas e soma só na janela (embarque nulo fica fora dela)."""
     na_janela = filtro_janela(cfg)
     linhas = (
         df.groupBy("arquivo_origem", "sha256")
@@ -64,6 +70,9 @@ def validar_publicacao(spark: SparkSession, cfg: Config, aprovadas: list[tuple[s
         if b["linhas_total"] != no_arquivo:
             motivos.append(f"lote {arq} ({sha}): Bronze tem {b['linhas_total']} linhas, "
                            f"arquivo pousado tem {no_arquivo} (metadados do Parquet)")
+        if s and s["linhas_total"] != s["linhas"]:
+            motivos.append(f"lote {arq} ({sha}): Silver tem {s['linhas_total'] - s['linhas']} linhas "
+                           "fora da janela ou sem embarque")
         s_linhas = s["linhas"] if s else 0
         s_soma = s["soma_total_amount"] if s else None
         if b["linhas"] != s_linhas or b["soma_total_amount"] != s_soma:

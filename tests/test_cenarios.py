@@ -11,7 +11,7 @@ import io
 import os
 import re
 import urllib.error
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 import pyarrow.parquet as pq
@@ -19,13 +19,19 @@ import pytest
 
 import batch.ingestao
 import batch.pipeline
+import batch.silver
 from batch.config import PublicacaoBloqueada
 from batch.ingestao import caminho_versao
 from batch.metricas import media_mensal, passageiros_por_hora, totais_mensais
 from batch.pipeline import executar
 from batch.publicacao import publicar_gold
-from batch.silver import versao_atual
+from batch.silver import filtro_versoes, versao_atual
+from conferencia import (comparar_histogramas, diferenca_versoes, entradas_do_lote, fora_da_janela,
+                         histograma_pyarrow, histograma_spark, par_idempotencia)
 from conftest import corrida
+from pyspark.sql import functions as F
+
+JAN = "yellow_tripdata_2023-01.parquet"
 
 
 def totais(spark, cfg):
@@ -60,7 +66,7 @@ def test_reenvio_identico_nao_muda_nada(spark, ambiente):
     assert resultado["bronze_inseridas"] == []
     assert versao_atual(spark, cfg.bronze) == versao_bronze
     assert spark.table(cfg.bronze).count() == 3
-    assert spark.table(cfg.gold).count() == 3  # as duas corridas iguais continuam duas
+    assert spark.table(cfg.gold).count() == 3  # as duas ocorrências iguais continuam duas
     assert totais(spark, cfg) == {"2023-01": Decimal("20"), "2023-02": Decimal("5")}
     propriedades = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {cfg.bronze}").collect()}
     assert propriedades.get("delta.appendOnly") == "true"
@@ -603,3 +609,81 @@ def test_tabelas_de_controle_so_aceitam_insercao(spark, ambiente):
     assert spark.table(cfg.rejeicoes).count() == 1
     assert [r["evento"] for r in spark.table(cfg.publicacoes).orderBy("registrado_em").collect()] == [
         "validada", "publicada"]
+
+
+# 17. Silver com linha fora da janela ou sem embarque: bloqueia e a Gold anterior permanece --
+
+
+@pytest.mark.parametrize("embarque", ["1999-12-31 10:00:00", None], ids=["fora_da_janela", "embarque_nulo"])
+def test_silver_fora_da_janela_bloqueia(spark, ambiente, monkeypatch, embarque):
+    cfg = ambiente.config("2023-01-01", "2023-02-01")
+    segunda = corrida("2023-01-06 11:00:00", 7.0)
+    segunda["tpep_pickup_datetime"] = None if embarque is None else datetime.fromisoformat(embarque)
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0), segunda], estilo="janeiro")
+    ambiente.manifestar({"2023-01": jan})
+    executar(spark, cfg)
+    assert totais(spark, cfg) == {"2023-01": Decimal("10")}  # a corrida de US$ 7 fica fora da janela
+    versao_gold = versao_atual(spark, cfg.gold)
+
+    # Regressão simulada: a Silver perde o filtro de janela. Na janela, Bronze e Silver continuam
+    # com 1 linha e US$ 10; só a regra "Silver inteira na janela" vê a linha a mais.
+    monkeypatch.setattr(batch.silver, "filtro_janela", lambda cfg_: F.lit(True))
+    with pytest.raises(PublicacaoBloqueada, match=r"lote yellow_tripdata_2023-01\.parquet \(\w+\): "
+                                                  r"Silver tem 1 linhas fora da janela ou sem embarque") as erro:
+        executar(spark, cfg)
+    monkeypatch.undo()
+
+    assert "divergência no lote" not in str(erro.value)  # a comparação só na janela passaria
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("10")}
+    assert spark.table(cfg.gold).count() == 1
+    assert [r["evento"] for r in spark.table(cfg.publicacoes).orderBy("registrado_em").collect()] == [
+        "validada", "publicada"]
+    # Critério só de leitura da conferência de aceite: acusa a Silver recusada, não a Gold publicada.
+    assert fora_da_janela(spark.table(cfg.silver), cfg) == 1
+    assert fora_da_janela(spark.table(cfg.gold), cfg) == 0
+
+
+# 18. Correção aprovada e reenvio sem mudança (A -> B -> B): conferência na versão vigente ---
+
+
+def test_conferencia_apos_correcao_aprovada(spark, ambiente):
+    cfg = ambiente.config("2023-01-01", "2023-03-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0),
+                                     corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-05 10:00:00", 5.0)])
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})
+    a = executar(spark, cfg)
+    ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 12.0),
+                               corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})  # correção aprovada
+    b1 = executar(spark, cfg)
+    b2 = executar(spark, cfg)  # reenvio sem mudança
+    assert (b1["bronze_inseridas"], b2["bronze_inseridas"]) == ([JAN], [])
+    assert totais(spark, cfg) == {"2023-01": Decimal("19"), "2023-02": Decimal("5")}
+
+    # Idempotência: o par comparado é (B, B), não (A, B).
+    eventos = spark.table(cfg.publicacoes).orderBy("registrado_em").collect()
+    publicadas = [e for e in eventos if e["evento"] == "publicada"]
+    assert [p["id_execucao"] for p in publicadas] == [x["id_execucao"] for x in (a, b1, b2)]
+    entradas = entradas_do_lote(eventos)
+    inicio, fim = par_idempotencia(publicadas, lambda p: entradas.get(p["id_execucao"]))
+    assert (inicio["id_execucao"], fim["id_execucao"]) == (b1["id_execucao"], b2["id_execucao"])
+    assert diferenca_versoes(spark, cfg.silver, inicio["versao_silver"], fim["versao_silver"]) == (0, 0)
+    assert diferenca_versoes(spark, cfg.gold, inicio["versao_gold"], fim["versao_gold"]) == (0, 0)
+    # Comparar com a primeira publicação misturaria entradas diferentes: a corrida de 10 virou 12.
+    assert diferenca_versoes(spark, cfg.gold, publicadas[0]["versao_gold"], fim["versao_gold"]) == (1, 1)
+
+    # Horário: a Bronze tem A e B de janeiro; o arquivo pousado da versão aprovada tem só B.
+    sha_b = hashlib.sha256(jan.read_bytes()).hexdigest()
+    aprovadas = [(JAN, sha_b), ("yellow_tripdata_2023-02.parquet", hashlib.sha256(fev.read_bytes()).hexdigest())]
+    referencia = histograma_pyarrow(caminho_versao(cfg.landing, JAN, sha_b))
+    assert referencia == {"2023-01-05 10": 1, "2023-01-06 11": 1}
+    fuso = spark.conf.get("spark.sql.session.timeZone")
+    bronze = spark.table(cfg.bronze)
+    assert histograma_spark(spark, bronze, "UTC")[JAN] == {"2023-01-05 10": 2, "2023-01-06 11": 2}  # A + B
+    vigente = {f: histograma_spark(spark, bronze.where(filtro_versoes(aprovadas)), f)
+               for f in ("America/New_York", "UTC")}
+    comparacao = comparar_histogramas({JAN: referencia}, vigente)
+    assert [(c["fuso_sessao"], c["baldes_diferentes"]) for c in comparacao] == [("America/New_York", 0), ("UTC", 0)]
+    assert spark.conf.get("spark.sql.session.timeZone") == fuso

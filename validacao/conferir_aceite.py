@@ -1,6 +1,7 @@
 """Conferência dos critérios de aceite sobre as tabelas publicadas.
 
-Não altera tabelas; grava um JSON de resultado (--saida).
+Não altera tabelas. Grava um JSON de resultado (--saida) e, se algum critério divergir,
+termina com erro depois de gravá-lo (src/conferencia.py), nos dois motores.
 
 Tarefa spark_python_task. Parâmetros:
   --raiz      pasta do repositório no workspace
@@ -14,16 +15,22 @@ então a conferência lê o conteúdo atual e exige que a última atualização 
 concluída com a Silver, a validação e a Gold concluídas (o equivalente a "versão atual = versão
 do último 'publicada'").
 
+Versões: a Bronze guarda também versões substituídas por uma correção aprovada. As comparações
+por arquivo (linhas, matriz arquivo x mês, horário) usam só as versões aprovadas no manifesto.
+A idempotência compara apenas execuções com o mesmo conjunto de entradas.
+
 Procedência dos valores de REFERENCIA: foram fornecidos de fora do repositório, calculados em
-DuckDB sobre os arquivos de origem. A consulta que os produziu não faz parte do repositório,
-então este script confere o pipeline contra esses números, mas não reproduz o cálculo deles.
+DuckDB sobre os arquivos de origem nas versões de REFERENCIA_VERSOES. A consulta que os produziu
+não faz parte do repositório, então este script confere o pipeline contra esses números, mas não
+reproduz o cálculo deles. Se o manifesto aprovar outra versão, o critério de versões diverge: as
+referências precisam ser recalculadas para a nova versão.
 """
 
 import argparse
 import json
 import os
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 sys.dont_write_bytecode = True
@@ -41,7 +48,6 @@ from identidade import imprimir_identidade  # noqa: E402
 
 identidade = imprimir_identidade(args.raiz)
 
-import numpy as np  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 from pyspark.sql import SparkSession  # noqa: E402
 from pyspark.sql import functions as F  # noqa: E402
@@ -49,7 +55,11 @@ from pyspark.sql import functions as F  # noqa: E402
 from batch.config import carregar_config, carregar_manifesto  # noqa: E402
 from batch.ingestao import caminho_versao  # noqa: E402
 from batch.metricas import passageiros_por_hora, totais_mensais  # noqa: E402
-from batch.silver import versao_atual  # noqa: E402
+from batch.silver import filtro_versoes, versao_atual  # noqa: E402
+from conferencia import (  # noqa: E402
+    Conferencia, comparar_histogramas, diferenca_versoes, entradas_do_lote, entradas_do_sdp,
+    fora_da_janela, histograma_pyarrow, histograma_spark, par_idempotencia,
+)
 
 REFERENCIA = {
     "linhas_arquivos": 16_186_386,
@@ -61,6 +71,13 @@ REFERENCIA = {
     "maio_consideradas": 3_352_124,
     "maio_cobertura_pct": Decimal("95.40"),
 }
+REFERENCIA_VERSOES = {
+    "yellow_tripdata_2023-01.parquet": "32df6f67578fa86c484a6b5ef23a5281992ff085521082340b0f9e5889e9a572",
+    "yellow_tripdata_2023-02.parquet": "4809e6aaac64f05a62d16a25d55713be1537ad64fc261e895eaf2d2120fe750a",
+    "yellow_tripdata_2023-03.parquet": "e7d44943111b007bf0e7084863511886e0db29f862f9a96239383a1f86c6c26e",
+    "yellow_tripdata_2023-04.parquet": "95c01c53c865e06489179bdecce3a59603697a1557c4d5d183c20ae13a144dc6",
+    "yellow_tripdata_2023-05.parquet": "9bd7d1c557bb9d0413619ba296b4828b884852a70bd07f2230b83f080d9a8591",
+}
 CONTRATO_GOLD = {
     "VendorID": "bigint", "passenger_count": "bigint", "total_amount": "double",
     "tpep_pickup_datetime": "timestamp_ntz", "tpep_dropoff_datetime": "timestamp_ntz",
@@ -70,26 +87,9 @@ MES_EMBARQUE = F.date_format("tpep_pickup_datetime", "yyyy-MM")
 
 spark = SparkSession.builder.getOrCreate()
 cfg = carregar_config(os.path.join(args.raiz, args.config))
-resultado = {"identidade_codigo": identidade, "spark_version": spark.version, "motor": args.motor,
-             "criterios": [], "detalhes": {}}
+conferencia = Conferencia(identidade_codigo=identidade, spark_version=spark.version, motor=args.motor)
+criterio, detalhe = conferencia.criterio, conferencia.detalhe
 TERMINAIS = ("COMPLETED", "FAILED", "CANCELED")
-
-
-def criterio(nome, referencia, observado, bate=None):
-    bate = (referencia == observado) if bate is None else bate
-    item = {"criterio": nome, "referencia": str(referencia), "observado": str(observado), "bate": bool(bate)}
-    resultado["criterios"].append(item)
-    print(f"[{'OK' if bate else 'DIVERGE'}] {nome}: referência {referencia} | observado {observado}")
-
-
-def detalhe(nome, valor):
-    resultado["detalhes"][nome] = valor
-    print(f"--- {nome}")
-    if isinstance(valor, list):
-        for linha in valor:
-            print("   ", linha)
-    else:
-        print("   ", valor)
 
 
 def _curto(nome):
@@ -159,10 +159,13 @@ else:
     validacao = spark.table(cfg.silver.rsplit(".", 1)[0] + ".validacao_lotes")
     detalhe("validacao_lotes", [r.asDict() for r in validacao.orderBy("arquivo_origem", "sha256").collect()])
 
-# ------------------------------------------------------------ linhas por arquivo
+# ------------------------------------------------------------ versões aprovadas e linhas por arquivo
 aprovadas = [(e.arquivo, e.sha256) for e in carregar_manifesto(cfg.manifesto)
              if e.aprovado and e.arquivo in cfg.arquivos_esperados()]
+criterio("versões aprovadas no manifesto = versões em que as referências foram calculadas",
+         REFERENCIA_VERSOES, dict(aprovadas))
 bronze = spark.table(cfg.bronze)
+bronze_aprovada = bronze.where(filtro_versoes(aprovadas))
 por_lote = {
     (r["arquivo_origem"], r["sha256"]): r
     for r in bronze.groupBy("arquivo_origem", "sha256")
@@ -185,11 +188,13 @@ criterio("Bronze = num_rows por arquivo e uma carga por lote", True,
          all(l["bate"] and l["cargas"] == 1 for l in linhas_lote))
 criterio("linhas no período (Silver publicada)", REFERENCIA["linhas_periodo"], silver.count())
 criterio("linhas no período (Gold publicada)", REFERENCIA["linhas_periodo"], gold.count())
+criterio("Silver e Gold publicadas: nenhuma linha fora da janela ou sem embarque", {"silver": 0, "gold": 0},
+         {"silver": fora_da_janela(silver, cfg), "gold": fora_da_janela(gold, cfg)})
 
 # ------------------------------------------------------------ matriz arquivo x mês de embarque
-matriz = (bronze.groupBy(MES_DO_ARQUIVO.alias("arquivo"), MES_EMBARQUE.alias("embarque"))
+matriz = (bronze_aprovada.groupBy(MES_DO_ARQUIVO.alias("arquivo"), MES_EMBARQUE.alias("embarque"))
           .count().orderBy("arquivo", "embarque").collect())
-detalhe("matriz_arquivo_x_mes_embarque (Bronze, todas as linhas)",
+detalhe("matriz_arquivo_x_mes_embarque (Bronze, versões aprovadas, todas as linhas)",
         [{"arquivo": r["arquivo"], "embarque": r["embarque"], "linhas": r["count"]} for r in matriz])
 cruzados = silver.where(MES_DO_ARQUIVO != MES_EMBARQUE)
 criterio("embarques de março no arquivo de abril", REFERENCIA["marco_no_arquivo_de_abril"],
@@ -220,41 +225,14 @@ detalhe("maio_por_arquivo", [
     .orderBy("arquivo").collect()])
 
 # ------------------------------------------------------------ fuso: Spark x pyarrow por data e hora
-def histograma_pyarrow(caminho):
-    """Contagem por 'AAAA-MM-DD HH' do relógio gravado no Parquet, sem conversão de fuso."""
-    coluna = pq.read_table(caminho, columns=["tpep_pickup_datetime"]).column(0)
-    assert coluna.type.tz is None, f"timestamp com fuso em {caminho}"
-    por_hora = {"s": 3_600, "ms": 3_600_000, "us": 3_600_000_000, "ns": 3_600_000_000_000}[coluna.type.unit]
-    valores = coluna.cast("int64").to_numpy(zero_copy_only=False)
-    baldes, contagens = np.unique(np.floor_divide(valores, por_hora), return_counts=True)
-    epoca = datetime(1970, 1, 1)
-    return {(epoca + timedelta(hours=int(b))).strftime("%Y-%m-%d %H"): int(c) for b, c in zip(baldes, contagens)}
-
-
-def histograma_spark(fuso):
-    spark.conf.set("spark.sql.session.timeZone", fuso)
-    linhas = (bronze.groupBy("arquivo_origem", F.date_format("tpep_pickup_datetime", "yyyy-MM-dd HH").alias("h"))
-              .count().collect())
-    por_arquivo = {}
-    for r in linhas:
-        por_arquivo.setdefault(r["arquivo_origem"], {})[r["h"]] = r["count"]
-    return por_arquivo
-
-
+# Só as versões aprovadas: com uma correção aprovada, a Bronze tem a versão antiga e a nova do
+# mesmo arquivo, e o arquivo pousado da versão aprovada tem só a nova.
 fuso_original = spark.conf.get("spark.sql.session.timeZone")
-spark_por_fuso = {f: histograma_spark(f) for f in ("America/New_York", "UTC")}
-spark.conf.set("spark.sql.session.timeZone", fuso_original)
-comparacao_fuso = []
-for arq, sha in aprovadas:
-    referencia = histograma_pyarrow(caminho_versao(cfg.landing, arq, sha))
-    for fuso, hist in spark_por_fuso.items():
-        observado = hist.get(arq, {})
-        diferentes = sorted(k for k in set(referencia) | set(observado) if referencia.get(k) != observado.get(k))
-        comparacao_fuso.append({"arquivo": arq, "fuso_sessao": fuso, "baldes_data_hora": len(referencia),
-                                "linhas": sum(referencia.values()), "baldes_diferentes": len(diferentes),
-                                "exemplos_diferentes": diferentes[:5]})
+referencias_hora = {arq: histograma_pyarrow(caminho_versao(cfg.landing, arq, sha)) for arq, sha in aprovadas}
+spark_por_fuso = {f: histograma_spark(spark, bronze_aprovada, f) for f in ("America/New_York", "UTC")}
+comparacao_fuso = comparar_histogramas(referencias_hora, spark_por_fuso)
 detalhe("fuso_original_da_sessao", fuso_original)
-detalhe("fuso_spark_x_pyarrow (todas as linhas, por data e hora)", comparacao_fuso)
+detalhe("fuso_spark_x_pyarrow (versões aprovadas, todas as linhas, por data e hora)", comparacao_fuso)
 criterio("hora de embarque no Spark = pyarrow em todos os arquivos e fusos de sessão", True,
          all(c["baldes_diferentes"] == 0 for c in comparacao_fuso))
 
@@ -264,11 +242,17 @@ detalhe("gold_tipos", tipos)
 criterio("contrato da Gold (cinco colunas e tipos)", CONTRATO_GOLD, tipos)
 
 # ------------------------------------------------------------ idempotência
+# Só entre execuções com o mesmo conjunto de entradas: o trecho final de execuções com as
+# entradas da última. Uma correção aprovada no meio muda a Silver e a Gold de propósito.
 if args.motor == "sdp":
     # Sem viagem no tempo nas materialized views: a Silver e a Gold de cada execução são comparadas
     # com a mesma versão publicada do lote (validacao/comparar_motores.py). Aqui: a Bronze.
-    if len(concluidas) >= 2:
-        primeira, ultima_ok = concluidas[0], concluidas[-1]
+    detalhe("idempotencia_entradas", [{"id": a["id"], "inicio": a["inicio"], "fluxos_bronze": sorted(entradas_do_sdp(a))}
+                                      for a in concluidas])
+    par = par_idempotencia(concluidas, entradas_do_sdp)
+    if par:
+        primeira, ultima_ok = par
+        detalhe("idempotencia_par_comparado", {"primeira": primeira["id"], "ultima": ultima_ok["id"]})
         inseridas = {f: n for f, n in ultima_ok["linhas_saida"].items() if f.startswith("bronze_")}
         detalhe("linhas_escritas_pelos_fluxos_da_bronze_na_ultima_atualizacao", inseridas)
         criterio("idempotência: fluxos da Bronze sem linhas na última atualização", 0, sum(inseridas.values()))
@@ -288,38 +272,36 @@ if args.motor == "sdp":
         except Exception as erro:  # histórico de streaming table indisponível: registrado, não inventado
             detalhe("bronze_historico", f"não disponível: {str(erro)[:300]}")
     else:
-        print("idempotência: uma única atualização concluída; comparação não aplicável")
-elif len(publicadas) >= 2:
-    p1, p2 = publicadas[0], publicadas[-1]
-
-    def diferenca(tabela, v1, v2):
-        a = spark.sql(f"SELECT * FROM {tabela} VERSION AS OF {v1}")
-        b = spark.sql(f"SELECT * FROM {tabela} VERSION AS OF {v2}")
-        return a.exceptAll(b).count(), b.exceptAll(a).count()
-
-    historico = spark.sql(f"DESCRIBE HISTORY {cfg.bronze}").select("version", "timestamp", "operation").collect()
-    detalhe("bronze_historico", [{"versao": h["version"], "quando": str(h["timestamp"]), "operacao": h["operation"]}
-                                 for h in historico])
-    escritas_depois = [h for h in historico if h["operation"] in ("WRITE", "MERGE", "UPDATE", "DELETE", "STREAMING UPDATE")
-                       and h["timestamp"] > p1["registrado_em"]]
-    versao_antes = max(h["version"] for h in historico if h["timestamp"] <= p1["registrado_em"])
-    linhas_antes = spark.sql(f"SELECT count(*) FROM {cfg.bronze} VERSION AS OF {versao_antes}").first()[0]
-    detalhe("bronze_versao_na_primeira_publicacao", versao_antes)
-    criterio("idempotência: Bronze sem linhas novas", linhas_antes, bronze.count())
-    criterio("idempotência: Bronze sem escritas depois da primeira publicação", 0, len(escritas_depois))
-    criterio("idempotência: Silver EXCEPT ALL (1->2, 2->1)", (0, 0),
-             diferenca(cfg.silver, p1["versao_silver"], p2["versao_silver"]))
-    criterio("idempotência: Gold EXCEPT ALL (1->2, 2->1)", (0, 0),
-             diferenca(cfg.gold, p1["versao_gold"], p2["versao_gold"]))
+        detalhe("idempotencia_par_comparado", "não aplicável: menos de duas atualizações concluídas "
+                                              "seguidas com as mesmas entradas da última")
 else:
-    print("idempotência: uma única publicação registrada; comparação não aplicável")
+    entradas = entradas_do_lote(eventos)
+    detalhe("idempotencia_entradas", [
+        {"id_execucao": p["id_execucao"], "registrado_em": str(p["registrado_em"]),
+         "lotes": None if entradas.get(p["id_execucao"]) is None
+         else sorted(f"{a} {s}" for a, s in entradas[p["id_execucao"]])} for p in publicadas])
+    par = par_idempotencia(publicadas, lambda p: entradas.get(p["id_execucao"]))
+    if par:
+        p1, p2 = par
+        detalhe("idempotencia_par_comparado", {"primeira": p1["id_execucao"], "ultima": p2["id_execucao"]})
+        historico = spark.sql(f"DESCRIBE HISTORY {cfg.bronze}").select("version", "timestamp", "operation").collect()
+        detalhe("bronze_historico", [{"versao": h["version"], "quando": str(h["timestamp"]), "operacao": h["operation"]}
+                                     for h in historico])
+        escritas_depois = [h for h in historico
+                           if h["operation"] in ("WRITE", "MERGE", "UPDATE", "DELETE", "STREAMING UPDATE")
+                           and h["timestamp"] > p1["registrado_em"]]
+        versao_antes = max(h["version"] for h in historico if h["timestamp"] <= p1["registrado_em"])
+        linhas_antes = spark.sql(f"SELECT count(*) FROM {cfg.bronze} VERSION AS OF {versao_antes}").first()[0]
+        detalhe("bronze_versao_na_primeira_publicacao", versao_antes)
+        criterio("idempotência: Bronze sem linhas novas", linhas_antes, bronze.count())
+        criterio("idempotência: Bronze sem escritas depois da primeira publicação", 0, len(escritas_depois))
+        criterio("idempotência: Silver EXCEPT ALL (1->2, 2->1)", (0, 0),
+                 diferenca_versoes(spark, cfg.silver, p1["versao_silver"], p2["versao_silver"]))
+        criterio("idempotência: Gold EXCEPT ALL (1->2, 2->1)", (0, 0),
+                 diferenca_versoes(spark, cfg.gold, p1["versao_gold"], p2["versao_gold"]))
+    else:
+        detalhe("idempotencia_par_comparado", "não aplicável: menos de duas publicações seguidas "
+                                              "com as mesmas entradas da última")
 
-# ------------------------------------------------------------ saída
-divergentes = [c["criterio"] for c in resultado["criterios"] if not c["bate"]]
-resultado["divergentes"] = divergentes
-print(f"critérios: {len(resultado['criterios'])}; divergentes: {len(divergentes)}")
-if args.saida:
-    os.makedirs(os.path.dirname(args.saida), exist_ok=True)
-    with open(args.saida, "w", encoding="utf-8") as fh:
-        json.dump(resultado, fh, ensure_ascii=False, indent=2, default=str)
-    print(f"resultado gravado em {args.saida}")
+# ------------------------------------------------------------ saída: grava e depois falha se divergiu
+conferencia.finalizar(args.saida)

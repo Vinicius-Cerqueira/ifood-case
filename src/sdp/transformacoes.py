@@ -193,8 +193,10 @@ def validacao_por_lote(bronze: DataFrame, silver: DataFrame, esperados: DataFram
     """Uma linha por lote esperado e por lote presente na Silver, com os números da validação.
 
     Mesmas regras do lote (batch.publicacao.validar_publicacao): contagem e soma DECIMAL de
-    total_amount Bronze x Silver com o mesmo filtro de janela, contagem da Bronze = num_rows do
-    Parquet pousado, uma carga por lote, e nenhum lote na Silver fora das versões aprovadas.
+    total_amount da Bronze na janela x Silver inteira, contagem da Bronze = num_rows do Parquet
+    pousado, uma carga por lote, e nenhum lote na Silver fora das versões aprovadas. Como a Silver
+    entra inteira, uma linha dela fora da janela ou sem embarque reprova a contagem e a soma; no
+    lote, a mesma linha reprova a regra "Silver inteira na janela".
     """
     na_janela = filtro_janela(cfg)
     chave = ["arquivo_origem", "sha256"]

@@ -6,13 +6,13 @@
 #   databricks bundle run testes_cenarios     --profile <perfil>
 #   databricks bundle run pipeline_lote       --profile <perfil>
 #   databricks bundle run conferencia_aceite  --profile <perfil>
+#   databricks bundle run analises            --profile <perfil>
 #   databricks bundle run pipeline_sdp        --profile <perfil>
 #   databricks bundle run verificacao_sdp     --profile <perfil>
-#   databricks bundle run analises            --profile <perfil>
-#   databricks bundle destroy  --profile <perfil>   # remove só o que o bundle criou
+#   databricks bundle destroy  --profile <perfil>   # remove só o que o bundle criou (não executado)
 #
 # O schema do case (workspace.ifood_case) e o Volume de landing não são gerenciados pelo
-# bundle; destroy não os apaga. Os schemas dos testes e da versão SDP (workspace.ifood_case_sdp)
+# bundle; são criados antes do primeiro deploy (README, "Execução") e destroy não os apaga. Os schemas dos testes e da versão SDP (workspace.ifood_case_sdp)
 # são gerenciados pelo bundle. Não verificado: o efeito do destroy sobre esses schemas quando
 # ainda têm tabelas e sobre as tabelas criadas pelos pipelines (ver README).
 
@@ -108,7 +108,7 @@ resources:
       tasks:
         - task_key: pytest_cenarios
           environment_key: testes
-          max_retries: 0  # sem isso o serverless repete a tarefa que falha (custo dobrado nos testes)
+          max_retries: 0  # sem isso o serverless repetiu sozinho as tarefas que falharam nos testes
           spark_python_task:
             python_file: ./tests/executar_no_databricks.py
             parameters:
