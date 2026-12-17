@@ -1,0 +1,35 @@
+# Dados: nunca versionar arquivos de dados nem saídas de execução
+*.parquet
+*.csv
+*.json.gz
+*.zip
+data/
+dados/
+resultados/
+spark-warehouse/
+metastore_db/
+derby.log
+*.crc
+
+# Segredos e credenciais
+.databrickscfg
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*token*
+*secret*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Ferramentas
+.databricks/
+.idea/
+.vscode/

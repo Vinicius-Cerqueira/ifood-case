@@ -1,0 +1,7 @@
+# Execução local dos testes (preparada, ainda não verificada localmente).
+# No Databricks serverless (ambiente 5) pyspark/delta vêm do runtime e
+# pyarrow 21.0.0 e pytest 8.3.5 já estão instalados.
+pyspark>=4.0,<4.1
+delta-spark>=4.0,<4.1
+pyarrow==21.0.0
+pytest==8.3.5

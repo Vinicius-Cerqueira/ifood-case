@@ -1,0 +1,12 @@
+{
+  "manifesto": "config/manifesto.json",
+  "landing": "/Volumes/workspace/ifood_case/landing",
+  "janela": {"inicio": "2023-01-01", "fim": "2023-06-01"},
+  "prefixo_arquivo": "yellow_tripdata_",
+  "tabelas": {
+    "bronze": "workspace.ifood_case.bronze_corridas",
+    "silver": "workspace.ifood_case.silver_corridas",
+    "gold": "workspace.ifood_case.gold_corridas",
+    "publicacoes": "workspace.ifood_case.controle_publicacoes"
+  }
+}

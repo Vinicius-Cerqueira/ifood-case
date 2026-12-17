@@ -1,0 +1,41 @@
+{
+  "versao_formato": 1,
+  "descricao": "Versões vigentes dos arquivos de origem. Alterado só por revisão humana; o pipeline apenas lê. status: pendente | aprovado.",
+  "arquivos": [
+    {
+      "arquivo": "yellow_tripdata_2023-01.parquet",
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-01.parquet",
+      "bytes": 47673370,
+      "sha256": "32df6f67578fa86c484a6b5ef23a5281992ff085521082340b0f9e5889e9a572",
+      "status": "pendente"
+    },
+    {
+      "arquivo": "yellow_tripdata_2023-02.parquet",
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-02.parquet",
+      "bytes": 47748012,
+      "sha256": "4809e6aaac64f05a62d16a25d55713be1537ad64fc261e895eaf2d2120fe750a",
+      "status": "pendente"
+    },
+    {
+      "arquivo": "yellow_tripdata_2023-03.parquet",
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-03.parquet",
+      "bytes": 56127762,
+      "sha256": "e7d44943111b007bf0e7084863511886e0db29f862f9a96239383a1f86c6c26e",
+      "status": "pendente"
+    },
+    {
+      "arquivo": "yellow_tripdata_2023-04.parquet",
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-04.parquet",
+      "bytes": 54222699,
+      "sha256": "95c01c53c865e06489179bdecce3a59603697a1557c4d5d183c20ae13a144dc6",
+      "status": "pendente"
+    },
+    {
+      "arquivo": "yellow_tripdata_2023-05.parquet",
+      "url": "https://d37ci6vzurychx.cloudfront.net/trip-data/yellow_tripdata_2023-05.parquet",
+      "bytes": 58654627,
+      "sha256": "9bd7d1c557bb9d0413619ba296b4828b884852a70bd07f2230b83f080d9a8591",
+      "status": "pendente"
+    }
+  ]
+}
