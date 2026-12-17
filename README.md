@@ -42,7 +42,7 @@ evento 'validada' (versão da Silver) ──► Gold (lê essa versão, não a m
 | Bronze | `bronze_corridas` | só inserção (`delta.appendOnly`) | versões aprovadas, conformadas: tipos sem perda e nome único `airport_fee` |
 | Silver | `silver_corridas` | reescrita integral | versões aprovadas, tipos normalizados, janela [2023-01-01, 2023-06-01) |
 | Controle | `controle_publicacoes` | só inserção | evento `validada` (intenção: versão da Silver e números por lote) e evento `publicada` (confirmação, com a versão da Gold) |
-| Controle | `controle_rejeicoes` | só inserção | arquivo, URL, SHA-256 esperado e recebido, bytes, status no manifesto, horário de detecção; não alimenta Silver nem Gold |
+| Controle | `controle_rejeicoes` | só inserção | arquivo, URL, SHA-256 e bytes esperados e recebidos, status no manifesto, horário de detecção; não alimenta Silver nem Gold |
 | Gold | `gold_corridas` | reescrita a partir da versão registrada | `VendorID`, `passenger_count`, `total_amount`, `tpep_pickup_datetime`, `tpep_dropoff_datetime` |
 
 ## Regras de dados
@@ -54,9 +54,14 @@ evento 'validada' (versão da Silver) ──► Gold (lê essa versão, não a m
   (erro HTTP ou de rede) ou sem lote na Bronze/Silver bloqueia, com o motivo explícito.
 - **Bronze conformada:** a Bronze não é cópia fiel da origem; aplica tipos sem perda e unifica
   `airport_fee`/`Airport_fee`. A cópia fiel é o arquivo pousado no Volume, no caminho da versão.
-- **Concorrência:** conferir e inserir na Bronze não é atômico. O job usa `max_concurrent_runs: 1`
-  e a validação bloqueia se a contagem da Bronze difere do `num_rows` do Parquet pousado ou se o
-  lote tem mais de um `ingerido_em`. Como a Bronze só aceita inserções, uma duplicata exige correção manual.
+- **Concorrência:** conferir e inserir na Bronze não é atômico. A trava fica no agendador: o job
+  `pipeline_lote` do `databricks.yml` tem `max_concurrent_runs: 1`, que impede duas execuções do mesmo
+  job, mas não uma execução manual ou outro job sobre as mesmas tabelas. Para esses casos, a validação
+  bloqueia se a contagem da Bronze difere do `num_rows` do Parquet pousado ou se o lote tem mais de um
+  `ingerido_em`. Como a Bronze só aceita inserções, uma duplicata exige correção manual.
+- **Falha parcial:** rejeições já detectadas são gravadas mesmo quando outro arquivo falha na mesma
+  execução (por exemplo, download incompleto). Arquivo já pousado com hash diferente do esperado
+  interrompe a execução sem sobrescrever.
 - **Publicação:** o evento `validada` é gravado antes da Gold e é a intenção; o evento `publicada`
   só é gravado depois que a Gold foi escrita. A Gold sempre lê a Silver na versão do último `validada`.
 - **Tipos:** IDs de fornecedor, zonas, `payment_type`, `RatecodeID` e `passenger_count` viram BIGINT.
@@ -74,18 +79,38 @@ evento 'validada' (versão da Silver) ──► Gold (lê essa versão, não a m
 2. Passageiros por hora de embarque em maio: média por corrida excluindo zero e nulo, com cobertura,
    zeros e nulos por hora. Valores de 7 a 9 são mantidos.
 
-## Testes de cenário
+## Execução (bundle)
 
-Rodam como job serverless definido em `databricks.yml` (bundle, `engine: direct`, ambiente serverless
-`environment_version: "5"` com dependências fixadas, `max_concurrent_runs: 1`). O workspace vem do perfil da CLI.
+Os jobs, o schema e o Volume dos testes estão em `databricks.yml` (bundle, `engine: direct`, ambiente
+serverless `environment_version: "5"` com dependências fixadas). O workspace vem do perfil da CLI.
+
+| Recurso | Função |
+|---|---|
+| job `pipeline_lote` | executa o pipeline com `config/pipeline.json` no schema `workspace.ifood_case`; `max_concurrent_runs: 1` |
+| job `conferencia_aceite` | confere os critérios de aceite sobre as versões publicadas (só leitura) e grava um JSON em `landing/_conferencia/` |
+| job `testes_cenarios` | roda o pytest; `max_concurrent_runs: 1` |
+| schema `workspace.ifood_case_testes` e Volume `arquivos` | tabelas e arquivos temporários dos testes, separados do case |
 
 ```bash
 databricks bundle validate --profile <perfil>
 databricks bundle deploy   --profile <perfil>
-databricks bundle run testes_cenarios --profile <perfil>
+databricks bundle run testes_cenarios    --profile <perfil>
+databricks bundle run pipeline_lote      --profile <perfil>
+databricks bundle run conferencia_aceite --profile <perfil>
 ```
 
-Cada teste cria tabelas com sufixo único no schema `workspace.ifood_case` e arquivos em
-`/Volumes/workspace/ifood_case/landing/_testes/execucao/<sufixo>`, e remove tudo ao final.
-O relatório JUnit fica em `/Volumes/workspace/ifood_case/landing/_testes/resultados/pytest_<run_id>.xml`.
+Para remover o que o bundle criou (jobs, schema e Volume de testes e arquivos do bundle no workspace):
+
+```bash
+databricks bundle destroy --profile <perfil>
+```
+
+O schema `workspace.ifood_case`, o Volume `landing` e as tabelas do case não pertencem ao bundle e
+não são apagados pelo `destroy`.
+
+## Testes de cenário
+
+Cada teste cria tabelas com sufixo único em `workspace.ifood_case_testes` e arquivos em
+`/Volumes/workspace/ifood_case_testes/arquivos/execucao/<sufixo>`, e remove tudo ao final.
+O relatório JUnit fica em `/Volumes/workspace/ifood_case_testes/arquivos/resultados/pytest_<run_id>.xml`.
 A saída do job imprime `spark.version`. O caminho com Spark local (`requirements.txt`) não foi verificado.

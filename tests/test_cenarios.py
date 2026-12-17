@@ -7,6 +7,9 @@ sem reutilizar código do pipeline para calculá-los.
 from __future__ import annotations
 
 import hashlib
+import io
+import os
+import re
 import urllib.error
 from datetime import date
 from decimal import Decimal
@@ -17,6 +20,7 @@ import pytest
 import batch.ingestao
 import batch.pipeline
 from batch.config import PublicacaoBloqueada
+from batch.ingestao import caminho_versao
 from batch.metricas import media_mensal, passageiros_por_hora, totais_mensais
 from batch.pipeline import executar
 from batch.publicacao import publicar_gold
@@ -74,7 +78,8 @@ def test_arquivo_corrigido_bloqueia_ate_aprovacao(spark, ambiente):
     executar(spark, cfg)
     assert totais(spark, cfg) == {"2023-01": Decimal("17"), "2023-02": Decimal("5")}
     versao_gold = versao_atual(spark, cfg.gold)
-    hash_antigo = hashlib.sha256(jan.read_bytes()).hexdigest()
+    conteudo_antigo = jan.read_bytes()
+    hash_antigo = hashlib.sha256(conteudo_antigo).hexdigest()
 
     # A origem publica uma correção: a tarifa de 10 passa a 12. O manifesto não mudou.
     ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 12.0),
@@ -91,8 +96,10 @@ def test_arquivo_corrigido_bloqueia_ate_aprovacao(spark, ambiente):
     rejeicoes = [r.asDict() for r in spark.table(cfg.rejeicoes).collect()]
     assert len(rejeicoes) == 1
     r = rejeicoes[0]
-    assert (r["arquivo"], r["sha256_esperado"], r["sha256_recebido"], r["bytes"], r["status_manifesto"]) == (
-        "yellow_tripdata_2023-01.parquet", hash_antigo, hash_novo, len(conteudo_novo), "aprovado")
+    assert (r["arquivo"], r["sha256_esperado"], r["sha256_recebido"], r["bytes_esperados"],
+            r["bytes_recebidos"], r["status_manifesto"]) == (
+        "yellow_tripdata_2023-01.parquet", hash_antigo, hash_novo, len(conteudo_antigo),
+        len(conteudo_novo), "aprovado")
     assert r["url"].endswith("yellow_tripdata_2023-01.parquet") and r["detectado_em"] is not None
 
     # Revisão humana aprova a nova versão no manifesto.
@@ -461,3 +468,137 @@ def test_arquivo_indisponivel_na_origem_bloqueia(spark, ambiente, monkeypatch, f
     monkeypatch.undo()
     assert not spark.catalog.tableExists(cfg.silver)
     assert not spark.catalog.tableExists(cfg.gold)
+
+
+# 13. Rejeição gravada mesmo quando outro arquivo falha na mesma execução -------------------
+
+
+class _RespostaTruncada:
+    """Resposta HTTP que entrega metade do conteúdo anunciado em Content-Length."""
+
+    def __init__(self, conteudo: bytes):
+        self._buf = io.BytesIO(conteudo[: len(conteudo) // 2])
+        self.headers = {"Content-Length": str(len(conteudo))}
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_rejeicao_gravada_quando_outro_arquivo_falha(spark, ambiente, monkeypatch):
+    cfg = ambiente.config("2023-01-01", "2023-03-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-05 10:00:00", 5.0)])
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})
+    executar(spark, cfg)
+    versao_gold = versao_atual(spark, cfg.gold)
+    hash_antigo = hashlib.sha256(jan.read_bytes()).hexdigest()
+
+    # Janeiro diverge do aprovado e o download de fevereiro chega incompleto (IOError).
+    ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 12.0)], estilo="janeiro")
+    hash_novo = hashlib.sha256(jan.read_bytes()).hexdigest()
+    conteudo_fev = fev.read_bytes()
+    original = batch.ingestao.urllib.request.urlopen
+
+    def urlopen_fevereiro_truncado(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, "full_url") else req
+        if url.endswith("yellow_tripdata_2023-02.parquet"):
+            return _RespostaTruncada(conteudo_fev)
+        return original(req, *args, **kwargs)
+
+    monkeypatch.setattr(batch.ingestao.urllib.request, "urlopen", urlopen_fevereiro_truncado)
+    with pytest.raises(OSError, match="Download incompleto"):
+        executar(spark, cfg)
+    monkeypatch.undo()
+
+    rejeicoes = [(r["arquivo"], r["sha256_esperado"], r["sha256_recebido"])
+                 for r in spark.table(cfg.rejeicoes).collect()]
+    assert rejeicoes == [("yellow_tripdata_2023-01.parquet", hash_antigo, hash_novo)]
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("10"), "2023-02": Decimal("5")}
+    assert os.listdir(os.path.join(cfg.landing, "_tmp")) == []  # temporários descartados
+
+
+# 14. Só a soma diverge, com a contagem igual: bloqueia --------------------------------------
+
+
+def test_divergencia_so_na_soma_bloqueia(spark, ambiente, monkeypatch):
+    cfg = ambiente.config("2023-01-01", "2023-02-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0),
+                                     corrida("2023-01-06 11:00:00", 7.0)], estilo="janeiro")
+    ambiente.manifestar({"2023-01": jan})
+    executar(spark, cfg)
+    versao_gold = versao_atual(spark, cfg.gold)
+
+    original = batch.pipeline.reconstruir_silver
+
+    def silver_com_valor_alterado(spark_, cfg_, aprovadas):
+        original(spark_, cfg_, aprovadas)
+        spark_.sql(f"UPDATE {cfg_.silver} SET total_amount = total_amount + 1 WHERE total_amount = 7.0")
+        return versao_atual(spark_, cfg_.silver)
+
+    monkeypatch.setattr(batch.pipeline, "reconstruir_silver", silver_com_valor_alterado)
+    with pytest.raises(PublicacaoBloqueada, match="divergência no lote yellow_tripdata_2023-01.parquet") as erro:
+        executar(spark, cfg)
+    monkeypatch.undo()
+
+    achado = re.search(r"Bronze (\d+) linhas / ([\d.]+), Silver (\d+) linhas / ([\d.]+)", str(erro.value))
+    assert achado is not None
+    assert (int(achado[1]), int(achado[3])) == (2, 2)  # contagem igual
+    assert (Decimal(achado[2]), Decimal(achado[4])) == (Decimal("17"), Decimal("18"))
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("17")}
+
+
+# 15. Arquivo já pousado com hash diferente: falha sem sobrescrever --------------------------
+
+
+def test_landing_corrompido_falha_sem_sobrescrever(spark, ambiente):
+    cfg = ambiente.config("2023-01-01", "2023-02-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0)], estilo="janeiro")
+    ambiente.manifestar({"2023-01": jan})
+    executar(spark, cfg)
+    versao_gold = versao_atual(spark, cfg.gold)
+
+    sha = hashlib.sha256(jan.read_bytes()).hexdigest()
+    pousado = caminho_versao(cfg.landing, "yellow_tripdata_2023-01.parquet", sha)
+    with open(pousado, "wb") as fh:
+        fh.write(b"conteudo corrompido")
+
+    with pytest.raises(OSError, match="Arquivo no landing corrompido"):
+        executar(spark, cfg)
+    with open(pousado, "rb") as fh:
+        assert fh.read() == b"conteudo corrompido"  # não sobrescreveu
+    assert os.listdir(os.path.join(cfg.landing, "_tmp")) == []
+    assert versao_atual(spark, cfg.gold) == versao_gold
+    assert totais(spark, cfg) == {"2023-01": Decimal("10")}
+
+
+# 16. Tabelas de controle e Bronze só aceitam inserções --------------------------------------
+
+
+def test_tabelas_de_controle_so_aceitam_insercao(spark, ambiente):
+    cfg = ambiente.config("2023-01-01", "2023-03-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-05 10:00:00", 5.0)])
+    ambiente.manifestar({"2023-01": jan}, pendentes={"2023-02": fev})
+    with pytest.raises(PublicacaoBloqueada, match="status 'pendente'"):
+        executar(spark, cfg)  # cria controle_rejeicoes
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})
+    executar(spark, cfg)  # cria controle_publicacoes
+
+    for tabela in (cfg.bronze, cfg.publicacoes, cfg.rejeicoes):
+        propriedades = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tabela}").collect()}
+        assert propriedades.get("delta.appendOnly") == "true", tabela
+        antes = spark.table(tabela).count()
+        with pytest.raises(Exception, match="(?i)append"):
+            spark.sql(f"DELETE FROM {tabela}").collect()
+        assert spark.table(tabela).count() == antes, tabela
+    assert spark.table(cfg.rejeicoes).count() == 1
+    assert [r["evento"] for r in spark.table(cfg.publicacoes).orderBy("registrado_em").collect()] == [
+        "validada", "publicada"]

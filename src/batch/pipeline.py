@@ -30,24 +30,26 @@ def executar(spark: SparkSession, cfg: Config, id_execucao: str | None = None) -
         log.warning("Entrada do manifesto fora da janela ignorada: %s", fora)
 
     bloqueios, rejeicoes, aprovadas, inseridas, linhas_origem = [], [], [], [], {}
-    for arquivo in esperados:
-        entrada = manifesto.get(arquivo)
-        if entrada is None:
-            bloqueios.append(f"{arquivo}: lote ausente do manifesto")
-            continue
-        pouso = pousar_versao(entrada, cfg.landing)
-        if pouso.bloqueio:
-            bloqueios.append(pouso.bloqueio)
-            if pouso.rejeicao:
-                rejeicoes.append(pouso.rejeicao)
-            continue
-        if ingerir_bronze(spark, cfg, arquivo, pouso.sha256_obtido, pouso.caminho):
-            inseridas.append(arquivo)
-        aprovadas.append((arquivo, pouso.sha256_obtido))
-        linhas_origem[(arquivo, pouso.sha256_obtido)] = pouso.linhas_arquivo
-
-    if rejeicoes:
-        registrar_rejeicoes(spark, cfg.rejeicoes, rejeicoes)
+    try:
+        for arquivo in esperados:
+            entrada = manifesto.get(arquivo)
+            if entrada is None:
+                bloqueios.append(f"{arquivo}: lote ausente do manifesto")
+                continue
+            pouso = pousar_versao(entrada, cfg.landing)
+            if pouso.bloqueio:
+                bloqueios.append(pouso.bloqueio)
+                if pouso.rejeicao:
+                    rejeicoes.append(pouso.rejeicao)
+                continue
+            if ingerir_bronze(spark, cfg, arquivo, pouso.sha256_obtido, pouso.caminho):
+                inseridas.append(arquivo)
+            aprovadas.append((arquivo, pouso.sha256_obtido))
+            linhas_origem[(arquivo, pouso.sha256_obtido)] = pouso.linhas_arquivo
+    finally:
+        # Grava as rejeições já detectadas mesmo que outro arquivo falhe com erro inesperado.
+        if rejeicoes:
+            registrar_rejeicoes(spark, cfg.rejeicoes, rejeicoes)
     if bloqueios:
         raise PublicacaoBloqueada(bloqueios)
 
@@ -66,12 +68,13 @@ def executar(spark: SparkSession, cfg: Config, id_execucao: str | None = None) -
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     spark = SparkSession.builder.getOrCreate()
+    log.info("spark.version=%s", spark.version)
     try:
         resultado = executar(spark, carregar_config(args.config))
     except PublicacaoBloqueada as erro:

@@ -137,7 +137,8 @@ def tratar_hash_nao_aprovado(entrada: EntradaManifesto, sha256_obtido: str, byte
         "url": entrada.url,
         "sha256_esperado": entrada.sha256,
         "sha256_recebido": sha256_obtido,
-        "bytes": bytes_obtidos,
+        "bytes_esperados": entrada.bytes,
+        "bytes_recebidos": bytes_obtidos,
         "status_manifesto": entrada.status,
     }
     return ResultadoPouso(entrada.arquivo, sha256_obtido, bytes_obtidos, None, motivo, rejeicao=rejeicao)
@@ -145,14 +146,14 @@ def tratar_hash_nao_aprovado(entrada: EntradaManifesto, sha256_obtido: str, byte
 
 def registrar_rejeicoes(spark: SparkSession, tabela: str, rejeicoes: list[dict]) -> None:
     """Registro só de inserções dos arquivos recusados. Não alimenta Silver nem Gold."""
+    esquema = ("arquivo STRING, url STRING, sha256_esperado STRING, sha256_recebido STRING, "
+               "bytes_esperados BIGINT, bytes_recebidos BIGINT, status_manifesto STRING")
     spark.sql(
-        f"CREATE TABLE IF NOT EXISTS {tabela} (arquivo STRING, url STRING, sha256_esperado STRING, "
-        "sha256_recebido STRING, bytes BIGINT, status_manifesto STRING, detectado_em TIMESTAMP) "
+        f"CREATE TABLE IF NOT EXISTS {tabela} ({esquema}, detectado_em TIMESTAMP) "
         "USING DELTA TBLPROPERTIES ('delta.appendOnly' = 'true')"
     )
-    esquema = ("arquivo STRING, url STRING, sha256_esperado STRING, sha256_recebido STRING, "
-               "bytes BIGINT, status_manifesto STRING")
-    colunas = ["arquivo", "url", "sha256_esperado", "sha256_recebido", "bytes", "status_manifesto"]
+    colunas = ["arquivo", "url", "sha256_esperado", "sha256_recebido", "bytes_esperados",
+               "bytes_recebidos", "status_manifesto"]
     (spark.createDataFrame([tuple(r[c] for c in colunas) for r in rejeicoes], esquema)
      .withColumn("detectado_em", F.current_timestamp())
      .write.mode("append").saveAsTable(tabela))
@@ -266,8 +267,10 @@ def ingerir_bronze(spark: SparkSession, cfg: Config, arquivo: str, sha256: str, 
     """Insere a versão na Bronze. Retorna False quando ela já existia (nada inserido).
 
     Conferir e inserir não é atômico: duas execuções simultâneas podem inserir o mesmo lote.
-    O job usa max_concurrent_runs=1 e a validação de publicação detecta a duplicata
-    (contagem diferente do num_rows do Parquet ou mais de um ingerido_em no lote).
+    A trava existe só no agendador: os jobs do bundle (databricks.yml) têm max_concurrent_runs=1,
+    o que impede duas execuções do mesmo job, mas não uma chamada direta a esta função nem
+    outro job apontando para as mesmas tabelas. Nesses casos a validação de publicação detecta
+    a duplicata (contagem diferente do num_rows do Parquet ou mais de um ingerido_em no lote).
     """
     garantir_tabela_bronze(spark, cfg.bronze)
     if versao_na_bronze(spark, cfg.bronze, arquivo, sha256):
