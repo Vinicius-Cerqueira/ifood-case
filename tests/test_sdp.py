@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 from pyspark.sql import functions as F
 
+import batch.ingestao
 from batch.config import Config, PublicacaoBloqueada, carregar_config, carregar_manifesto
 from batch.ingestao import caminho_versao, conformar_bronze
 from batch.metricas import media_mensal, passageiros_por_hora, totais_mensais
@@ -34,6 +35,7 @@ from batch.pipeline import executar
 from conftest import corrida
 from sdp import transformacoes as tr
 from sdp.pouso import pousar_aprovadas
+from test_cenarios import _RespostaTruncada
 
 JAN, FEV, MAR, ABR = (f"yellow_tripdata_2023-{m:02d}.parquet" for m in (1, 2, 3, 4))
 SEM_HASH = "0" * 64
@@ -257,6 +259,43 @@ def test_pouso_sdp_so_deixa_versao_aprovada_no_landing(spark, ambiente):
     assert [(l.arquivo, l.sha256, l.linhas_parquet) for l in lotes] == [
         (JAN, hash_jan_aprovado, None), (FEV, None, None), (MAR, hash_mar, None)]
     assert tr.versoes_pousadas(cfg) == []
+
+
+def test_pouso_sdp_grava_rejeicao_quando_outro_arquivo_falha(spark, ambiente, monkeypatch):
+    """Espelha o cenário 13 do lote: o finally de pousar_aprovadas grava a rejeição já detectada."""
+    cfg = ambiente.config("2023-01-01", "2023-03-01")
+    jan = ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 10.0)], estilo="janeiro")
+    fev = ambiente.fonte("2023-02", [corrida("2023-02-05 10:00:00", 5.0)])
+    ambiente.manifestar({"2023-01": jan, "2023-02": fev})
+    pousar_aprovadas(spark, cfg)
+    hash_antigo, hash_fev = _sha(jan), _sha(fev)
+    pousadas = [(l.arquivo, l.sha256) for l in tr.versoes_pousadas(cfg)]
+    assert pousadas == [(JAN, hash_antigo), (FEV, hash_fev)]
+
+    # Janeiro diverge do aprovado e o download de fevereiro chega incompleto (IOError).
+    ambiente.fonte("2023-01", [corrida("2023-01-05 10:00:00", 12.0)], estilo="janeiro")
+    hash_novo = _sha(jan)
+    conteudo_fev = fev.read_bytes()
+    original = batch.ingestao.urllib.request.urlopen
+
+    def urlopen_fevereiro_truncado(req, *args, **kwargs):
+        url = req.full_url if hasattr(req, "full_url") else req
+        if url.endswith(FEV):
+            return _RespostaTruncada(conteudo_fev)
+        return original(req, *args, **kwargs)
+
+    monkeypatch.setattr(batch.ingestao.urllib.request, "urlopen", urlopen_fevereiro_truncado)
+    with pytest.raises(OSError, match="Download incompleto"):
+        pousar_aprovadas(spark, cfg)
+    monkeypatch.undo()
+
+    rejeicoes = [(r["arquivo"], r["status_manifesto"], r["sha256_esperado"], r["sha256_recebido"])
+                 for r in spark.table(cfg.rejeicoes).collect()]
+    assert rejeicoes == [(JAN, "aprovado", hash_antigo, hash_novo)]
+    # O landing segue só com as versões pousadas antes; nada da execução que falhou ficou lá.
+    assert [(l.arquivo, l.sha256) for l in tr.versoes_pousadas(cfg)] == pousadas
+    assert not os.path.exists(os.path.dirname(caminho_versao(cfg.landing, JAN, hash_novo)))
+    assert os.listdir(os.path.join(cfg.landing, "_tmp")) == []  # temporários descartados
 
 
 # ================================================================ ponta a ponta

@@ -110,17 +110,30 @@ job pipeline_sdp
 | reenvio idêntico não insere | o fluxo de uma versão substituída continua no grafo; se ela voltar a ser aprovada, o checkpoint impede reler o arquivo |
 | inteiro sem representação exata, tipo incompatível | mesma conformação do lote (`planejar_conformacao`); o que no lote é contagem antes de inserir vira guarda por linha (`raise_error`) |
 | validação antes de publicar | `liberacao()` recalcula a validação por lote na consulta da Gold; lote reprovado ou ausente faz a consulta falhar e a Gold mantém o conteúdo anterior |
-| Silver reescrita mesmo se a validação falha | igual: a Silver é atualizada; a Gold não |
+| Silver reescrita mesmo se a validação falha | igual na divergência de contagem ou soma: a Silver é atualizada e a Gold não. No lote ausente é diferente: o lote bloqueia antes da Silver; o SDP disparado fora do job (sem a tarefa `pouso` antes) reescreve a Silver sem aquele lote até a próxima atualização boa, e a Gold não muda |
 | registro `validada`/`publicada` com versões | log de eventos do pipeline publicado como tabela (`eventos_pipeline`): estado de cada atualização e de cada fluxo, expectativas e linhas escritas |
 
 A Gold não lê `validacao_lotes`: numa atualização a falha de uma expectativa desfaz só o fluxo daquela
 tabela, e a Gold leria o conteúdo anterior (aprovado). Por isso a validação está dentro da consulta
 da Gold, entrando por UNION ALL (uma junção com a Silver vazia poderia ser eliminada pelo otimizador).
 
+`validacao_lotes` mostra o estado da última publicação: numa atualização que falha, a expectativa
+reprovada desfaz o fluxo dela e a tabela continua com o conteúdo anterior. O motivo da falha fica no
+log de eventos (`eventos_pipeline`).
+
+Só a tarefa `pouso` grava no Volume `landing` do SDP. O pipeline cria um fluxo para cada diretório
+`sha256_*` que encontra e grava na Bronze o `sha256` tirado do nome do diretório, sem recalcular o
+hash. Um arquivo copiado à mão para lá entraria na Bronze com esse rótulo; a Silver e a Gold não o
+leriam, porque filtram as versões aprovadas no manifesto.
+
 Custo de uma nova atualização sem arquivo novo: os fluxos da Bronze não leem nada e a Silver fica como
 está (`MAINTENANCE_TYPE_NO_OP` no log de eventos), mas a validação e a Gold são recalculadas por inteiro
 (`COMPLETE_RECOMPUTE`), porque os lotes esperados vêm do manifesto como DataFrame fora do Delta
 (`INPUT_NOT_IN_DELTA`). Nos cinco meses isso levou cerca de 70 s de atualização.
+
+A idempotência da Silver e da Gold no SDP é transitiva: a verificação depois de cada uma das duas
+atualizações deu EXCEPT ALL (0, 0) contra a mesma versão publicada do lote, e a Bronze não teve
+escrita nova depois da primeira. Não há EXCEPT ALL direto entre as duas atualizações, como há no lote.
 
 | Recurso SDP | Função |
 |---|---|
@@ -172,7 +185,8 @@ tabelas e sobre as tabelas criadas pelos pipelines.
 ## Testes de cenário
 
 Cada teste cria tabelas com sufixo único em `workspace.ifood_case_testes` e arquivos em
-`/Volumes/workspace/ifood_case_testes/arquivos/execucao/<sufixo>`, e remove tudo ao final.
+`/Volumes/workspace/ifood_case_testes/arquivos/execucao/<sufixo>`. Os testes do lote e os unitários
+do SDP removem tudo ao final; os de ponta a ponta do SDP não removem as tabelas do pipeline (abaixo).
 O relatório JUnit fica em `/Volumes/workspace/ifood_case_testes/arquivos/resultados/pytest_<run_id>.xml`.
 A saída do job imprime `spark.version`. O caminho com Spark local (`requirements.txt`) não foi verificado.
 
@@ -183,3 +197,15 @@ segunda atualização sem mudança, correção aprovada, lote ausente, valor nã
 a ser aprovada. As tabelas desse pipeline ficam em `workspace.ifood_case_testes`, com o sufixo de cada
 teste (a Bronze não aceita reinício), e continuam lá depois do teste: os testes não as apagam. Tabelas
 de datasets que saem da definição do pipeline também continuaram no schema.
+
+Limpeza (apagar só com aprovação; comandos não executados): as tabelas
+`workspace.ifood_case_testes.t<sufixo>_sdp_*` dos testes de ponta a ponta e os datasets que ficaram de
+versões anteriores da definição (`bronze_corridas`, `silver_corridas`, `gold_corridas` e
+`validacao_lotes` nesse schema). Confira a lista com `SHOW TABLES IN workspace.ifood_case_testes LIKE 't*_sdp_*'`
+e remova uma a uma com `DROP TABLE` (`DROP MATERIALIZED VIEW` para as views). Não foi verificado se o
+catálogo aceita remover, fora do pipeline, tabelas que o pipeline criou.
+
+As tarefas dos jobs `testes_cenarios`, `pipeline_sdp` e `verificacao_sdp` têm `max_retries: 0` e não
+se repetem sozinhas: uma falha transitória (rede, serverless indisponível) exige rodar o job de novo.
+`pipeline_lote` e `conferencia_aceite` não definem `max_retries`; sem ele, o serverless repetiu
+sozinho as tarefas que falharam nos testes.

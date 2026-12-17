@@ -12,7 +12,8 @@
 #
 # O schema do case (workspace.ifood_case) e o Volume de landing não são gerenciados pelo
 # bundle; destroy não os apaga. Os schemas dos testes e da versão SDP (workspace.ifood_case_sdp)
-# são gerenciados e são removidos no destroy, com as tabelas dos pipelines.
+# são gerenciados pelo bundle. Não verificado: o efeito do destroy sobre esses schemas quando
+# ainda têm tabelas e sobre as tabelas criadas pelos pipelines (ver README).
 
 bundle:
   name: ifood-case
