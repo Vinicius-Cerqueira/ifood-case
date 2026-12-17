@@ -301,8 +301,11 @@ tarefas que falharam nos testes.
 ```bash
 mkdir /tmp/ic && git archive <commit> | tar -x -C /tmp/ic && cd /tmp/ic
 { ls databricks.yml; find analysis config src tests validacao -type f \( -name '*.py' -o -name '*.sql' -o -name '*.json' \); } \
-  | LC_ALL=C sort | xargs sha256sum | sha256sum
+  | LC_ALL=C sort | xargs sha256sum --text | sha256sum
 ```
+
+O `--text` mantém cada linha no formato `<hash>  <caminho>`, que é o da regra. No Linux ele já é o
+padrão; no Git Bash do Windows, sem ele, o `sha256sum` marca as linhas com `*` e o resultado muda.
 
 **Custo e efeito de uma nova execução:**
 
