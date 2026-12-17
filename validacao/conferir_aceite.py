@@ -1,4 +1,6 @@
-"""Conferência dos critérios de aceite sobre as tabelas publicadas (somente leitura).
+"""Conferência dos critérios de aceite sobre as tabelas publicadas.
+
+Não altera tabelas; grava um JSON de resultado (--saida).
 
 Tarefa spark_python_task. Parâmetros:
   --raiz      pasta do repositório no workspace
@@ -10,7 +12,7 @@ Lote: lê a Silver e a Gold nas versões do último evento 'publicada' do regist
 SDP: o registro é o log de eventos do pipeline. As materialized views não têm viagem no tempo,
 então a conferência lê o conteúdo atual e exige que a última atualização terminada tenha sido
 concluída com a Silver, a validação e a Gold concluídas (o equivalente a "versão atual = versão
-do último 'publicada'"). Nenhuma tabela é alterada.
+do último 'publicada'").
 
 Procedência dos valores de REFERENCIA: foram fornecidos de fora do repositório, calculados em
 DuckDB sobre os arquivos de origem. A consulta que os produziu não faz parte do repositório,
@@ -34,6 +36,10 @@ parser.add_argument("--saida", default=None)
 args = parser.parse_args()
 args.config = args.config or ("config/sdp.json" if args.motor == "sdp" else "config/pipeline.json")
 sys.path.insert(0, os.path.join(args.raiz, "src"))
+
+from identidade import imprimir_identidade  # noqa: E402
+
+identidade = imprimir_identidade(args.raiz)
 
 import numpy as np  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
@@ -64,7 +70,8 @@ MES_EMBARQUE = F.date_format("tpep_pickup_datetime", "yyyy-MM")
 
 spark = SparkSession.builder.getOrCreate()
 cfg = carregar_config(os.path.join(args.raiz, args.config))
-resultado = {"spark_version": spark.version, "motor": args.motor, "criterios": [], "detalhes": {}}
+resultado = {"identidade_codigo": identidade, "spark_version": spark.version, "motor": args.motor,
+             "criterios": [], "detalhes": {}}
 TERMINAIS = ("COMPLETED", "FAILED", "CANCELED")
 
 

@@ -1,4 +1,6 @@
-"""Comparação linha a linha entre a versão em lote e a versão SDP (somente leitura).
+"""Comparação linha a linha entre a versão em lote e a versão SDP.
+
+Não altera tabelas; grava um JSON de resultado (--saida).
 
 Tarefa spark_python_task. Parâmetros:
   --raiz         pasta do repositório no workspace
@@ -30,6 +32,10 @@ parser.add_argument("--saida", default=None)
 args = parser.parse_args()
 sys.path.insert(0, os.path.join(args.raiz, "src"))
 
+from identidade import imprimir_identidade  # noqa: E402
+
+identidade = imprimir_identidade(args.raiz)
+
 from pyspark.sql import SparkSession  # noqa: E402
 
 from batch.config import carregar_config  # noqa: E402
@@ -52,7 +58,7 @@ lado_lote = {
 }
 lado_sdp = {"bronze": sdp.bronze, "silver": sdp.silver, "gold": sdp.gold}
 
-resultado = {"spark_version": spark.version, "publicacao_lote": {
+resultado = {"identidade_codigo": identidade, "spark_version": spark.version, "publicacao_lote": {
     "registrado_em": str(ultima["registrado_em"]), "versao_silver": ultima["versao_silver"],
     "versao_gold": ultima["versao_gold"], "id_execucao": ultima["id_execucao"]}, "tabelas": []}
 

@@ -561,6 +561,11 @@ def test_sdp_correcao_e_bloqueios_preservam_gold(spark, ambiente, pipeline_sdp):
     assert u.fluxos.get("validacao_lotes") == "FAILED", u.fluxos
     assert any("bloqueada pela valida" in e and "lote_presente_na_bronze" in e for e in u.erros), u.erros
     assert _linhas(spark, cfg.gold) == gold_publicada
+    #    Diferente do lote, que bloqueia antes da Silver: aqui a Silver não tem a trava da Gold e é
+    #    reescrita sem o lote ausente (só março), até a próxima atualização boa.
+    assert u.fluxos.get(silver_nome) == "COMPLETED", u.fluxos
+    assert sorted((r[0], r[1]) for r in spark.table(cfg.silver).groupBy("arquivo_origem").count().collect()) \
+        == [(MAR, 1)]
 
     # d) Março corrigido com passenger_count não inteiro (arquivo gravado com tipos de janeiro):
     #    a Silver falha antes de converter e a Gold não muda.

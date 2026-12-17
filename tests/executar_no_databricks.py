@@ -32,6 +32,10 @@ if args.pipeline_teste:
 os.chdir(args.raiz)
 sys.path.insert(0, os.path.join(args.raiz, "src"))
 
+from identidade import imprimir_identidade  # noqa: E402
+
+imprimir_identidade(args.raiz)
+
 import pyspark  # noqa: E402
 import pytest  # noqa: E402
 from pyspark.sql import SparkSession  # noqa: E402

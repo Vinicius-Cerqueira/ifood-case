@@ -8,6 +8,7 @@
 #   databricks bundle run conferencia_aceite  --profile <perfil>
 #   databricks bundle run pipeline_sdp        --profile <perfil>
 #   databricks bundle run verificacao_sdp     --profile <perfil>
+#   databricks bundle run analises            --profile <perfil>
 #   databricks bundle destroy  --profile <perfil>   # remove só o que o bundle criou
 #
 # O schema do case (workspace.ifood_case) e o Volume de landing não são gerenciados pelo
@@ -139,6 +140,7 @@ resources:
       tasks:
         - task_key: pipeline
           environment_key: pipeline
+          max_retries: 0
           spark_python_task:
             python_file: ./src/executar_pipeline.py
             parameters:
@@ -180,7 +182,8 @@ resources:
             dependencies:
               - pyarrow==21.0.0
 
-    # Somente leitura: SDP x lote linha a linha e conferência da versão SDP com as âncoras.
+    # SDP x lote linha a linha e conferência da versão SDP com as âncoras.
+    # Não altera tabelas; grava um JSON de resultado por tarefa no Volume resultados.
     verificacao_sdp:
       name: ifood-case-verificacao-sdp
       max_concurrent_runs: 1
@@ -218,6 +221,7 @@ resources:
             dependencies:
               - pyarrow==21.0.0
 
+    # Não altera tabelas; grava um JSON de resultado em landing/_conferencia/.
     conferencia_aceite:
       name: ifood-case-conferencia-aceite
       max_concurrent_runs: 1
@@ -225,6 +229,7 @@ resources:
       tasks:
         - task_key: conferencia
           environment_key: conferencia
+          max_retries: 0
           spark_python_task:
             python_file: ./validacao/conferir_aceite.py
             parameters:
@@ -238,3 +243,25 @@ resources:
             environment_version: "5"
             dependencies:
               - pyarrow==21.0.0
+
+    # Respostas às perguntas do case sobre a Gold do lote, na versão do último 'publicada'.
+    # Só leitura: não altera tabelas nem grava arquivos; a saída fica no log da tarefa.
+    analises:
+      name: ifood-case-analises
+      max_concurrent_runs: 1
+      timeout_seconds: 3600
+      tasks:
+        - task_key: respostas
+          environment_key: analises
+          max_retries: 0
+          spark_python_task:
+            python_file: ./analysis/executar_analises.py
+            parameters:
+              - --raiz
+              - ${workspace.file_path}
+              - --execucao
+              - "{{job.run_id}}"
+      environments:
+        - environment_key: analises
+          spec:
+            environment_version: "5"

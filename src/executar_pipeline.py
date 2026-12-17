@@ -17,6 +17,10 @@ parser.add_argument("--config", default="config/pipeline.json")
 args = parser.parse_args()
 sys.path.insert(0, os.path.join(args.raiz, "src"))
 
+from identidade import imprimir_identidade  # noqa: E402
+
+imprimir_identidade(args.raiz)
+
 from batch.pipeline import main  # noqa: E402
 
 main(["--config", os.path.join(args.raiz, args.config)])
