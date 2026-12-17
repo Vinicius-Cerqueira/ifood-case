@@ -3,9 +3,9 @@
 Ingestão, disponibilização e análise das corridas Yellow da TLC de janeiro a maio de 2023,
 em PySpark + Delta no Databricks (Free Edition, serverless).
 
-> Estado: fase 1 (esqueleto e implementação em lote validada com amostras pequenas).
-> A execução com os cinco meses reais, a versão comparativa em `src/sdp/` e as análises
-> em `analysis/` ainda não foram feitas.
+> Estado: fase 2 (pipeline em lote executado com os cinco meses reais, critérios de aceite e
+> idempotência conferidos pelo job `conferencia_aceite`). A versão comparativa em `src/sdp/` e
+> as análises em `analysis/` ainda não foram feitas.
 
 ## Estrutura
 
@@ -13,8 +13,10 @@ em PySpark + Delta no Databricks (Free Edition, serverless).
 config/manifesto.json   versões vigentes (SHA-256) de cada arquivo; só revisão humana altera
 config/pipeline.json    janela, Volume de landing e nomes das tabelas
 src/batch/              implementação principal em lote
+src/executar_pipeline.py  ponto de entrada do job `pipeline_lote`
 src/sdp/                implementação comparativa (Auto Loader + Spark Declarative Pipelines), a fazer
 tests/                  testes de cenário (pytest) com dados pequenos
+validacao/              conferência dos critérios de aceite sobre as tabelas publicadas (só leitura)
 analysis/               respostas às perguntas, a fazer
 ```
 
