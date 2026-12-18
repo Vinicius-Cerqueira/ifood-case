@@ -274,8 +274,10 @@ repositório. A conferência (`validacao/conferir_aceite.py`) compara o pipeline
 não reproduz o cálculo deles. Os números ficam ligados aos hashes dos arquivos em que foram
 calculados (`REFERENCIA_VERSOES`): se o manifesto aprovar outra versão, o critério de versões diverge
 e as referências precisam ser recalculadas. A hora de embarque é conferida dentro da própria conferência, lendo os
-arquivos pousados com pyarrow. O job `analises` confere as consultas SQL com as funções de
-`src/batch/metricas.py`.
+arquivos pousados com pyarrow. O job `analises` confere as consultas SQL das duas respostas com as
+funções de `src/batch/metricas.py`. Os cenários de sensibilidade não têm conferência independente: a
+média com os zeros como zero é comparada com a mesma média de `passenger_count` calculada pela API de
+DataFrame, e a média por corrida, com a soma dos totais dividida pelas corridas.
 
 ## Execução (bundle)
 
@@ -372,8 +374,10 @@ Os testes de cenário exercitam o código atual. Nos dados reais, uma consulta c
 Silver e a Gold publicadas só têm embarques preenchidos e dentro da janela. Não houve recarga
 para demonstrar a equivalência entre as versões do código. Assim, a identidade prova o código das
 execuções de hoje, não o código que gravou as tabelas: a Gold v1 foi publicada antes do commit
-`8ac2673`, e `src/batch/ingestao.py` mudou depois, em `3d1ef38`. A equivalência entre os dois vem do
-diff e da revisão da refatoração, não do hash.
+`8ac2673`; depois, `src/batch/ingestao.py` mudou em `3d1ef38` e `src/batch/publicacao.py` em
+`299defc` e `03d3a81`. Os arquivos de `src/sdp` também mudaram em `299defc` e `03d3a81`, depois das
+atualizações reais do pipeline SDP. A equivalência entre as versões vem do diff e da revisão das
+mudanças, não do hash.
 
 **Custo e efeito de uma nova execução:**
 
@@ -381,7 +385,7 @@ diff e da revisão da refatoração, não do hash.
 |---|---|
 | `pipeline_lote` | baixa de novo os cinco arquivos (cerca de 264 MB) para conferir os hashes; sem arquivo novo, não insere na Bronze nem toca o landing; cria Silver e Gold numa versão nova com o mesmo conteúdo e grava dois eventos em `controle_publicacoes` |
 | `pipeline_sdp` | O pouso volta a baixar e conferir os arquivos. Na segunda execução real, os fluxos da Bronze não gravaram linhas e a Silver ficou sem recálculo (`MAINTENANCE_TYPE_NO_OP`). A validação e a Gold tiveram recálculo integral (`COMPLETE_RECOMPUTE`). O log apontou `INPUT_NOT_IN_DELTA` e os lotes esperados vêm de um DataFrame criado a partir do manifesto. |
-| `conferencia_aceite`, `verificacao_sdp` | Leem tabelas e gravam um JSON por tarefa, um no lote e dois no SDP em caso de sucesso. |
+| `conferencia_aceite`, `verificacao_sdp` | Leem tabelas e gravam um JSON por tarefa, um no lote e dois no SDP, inclusive quando há divergência: a tarefa grava o JSON e depois falha. No SDP, a conferência roda mesmo se a comparação falhar (`run_if: ALL_DONE`). |
 | `analises` | só lê |
 | `testes_cenarios` | cria tabelas e arquivos só em `ifood_case_testes`; atualiza o pipeline de testes |
 
@@ -455,8 +459,8 @@ usam os cinco meses reais.
 | `pipeline_sdp`, 1ª execução | 2 min 27 s | atualização do pipeline: 102,6 s |
 | `pipeline_sdp`, 2ª execução | 1 min 55 s | sem arquivo novo; atualização: 70,2 s |
 | `verificacao_sdp` | 1 min 42 s a 1 min 59 s | |
-| `analises` | 26 s a 2 min 56 s | a mais longa rodou junto com a bateria de testes; a causa da diferença não foi medida |
-| `testes_cenarios`, bateria completa | 21 min 13 s | 57 testes, todos aprovados; o pytest mede 18 min 41 s |
+| `analises` | 26 s a 2 min 56 s | as duas execuções rodaram junto com uma bateria de testes; a causa da diferença não foi medida |
+| `testes_cenarios`, bateria completa | 18 min 22 s | 60 testes, todos aprovados; o pytest mede 17 min 52 s |
 
 ## Limites conhecidos
 
