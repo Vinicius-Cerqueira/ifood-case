@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="450" viewBox="0 0 1200 450" role="img" aria-labelledby="title desc">
+  <title id="title">NYC Yellow Taxi charges and passenger counts, January to May 2023</title>
+  <desc id="desc">Five monthly totals average $90,120,269.65. In May, hourly averages range from 1.2610 passengers per eligible trip at 06:00 to 1.4541 at 02:00. The source tables are in analysis/answers.md, Gold version 2.</desc>
+  <rect width="1200" height="450" rx="19" fill="#0e1e2c"/>
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <path d="M550 36 L550 414" stroke="#334657" stroke-width="1.5"/>
+    <rect fill="#ffcc4b" x="40" y="34" width="7" height="7"/>
+    <rect fill="#ffcc4b" x="47" y="41" width="7" height="7"/>
+    <rect fill="#ffcc4b" x="54" y="34" width="7" height="7"/>
+    <rect fill="#ffcc4b" x="61" y="41" width="7" height="7"/>
+    <rect fill="#ffcc4b" x="68" y="34" width="7" height="7"/>
+    <rect fill="#ffcc4b" x="75" y="41" width="7" height="7"/>
+    <text x="96" y="49" font-size="19" font-weight="700" fill="#ffcc4b" text-anchor="start" letter-spacing="1.9">MONTHLY CHARGES</text>
+    <text x="38" y="108" font-size="49" font-weight="700" fill="#f7fafc" text-anchor="start">$90,120,269.65</text>
+    <text x="40" y="148" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="start">Average per month  ·  Bars in USD millions</text>
+    <path d="M39 374 L511 374" stroke="#657889" stroke-width="1.5"/>
+    <path d="M57 374 V253.05 q0 -5 5 -5 h48 q5 0 5 5 V374 Z" fill="#ffcc4b"><title>$82,863,594.11</title></path>
+    <text x="86" y="235.05" font-size="20" font-weight="600" fill="#f7fafc" text-anchor="middle">82.86</text>
+    <text x="86" y="411" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="middle">Jan</text>
+    <path d="M151 374 V259.86 q0 -5 5 -5 h48 q5 0 5 5 V374 Z" fill="#ffcc4b"><title>$78,381,600.43</title></path>
+    <text x="180" y="241.86" font-size="20" font-weight="600" fill="#f7fafc" text-anchor="middle">78.38</text>
+    <text x="180" y="411" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="middle">Feb</text>
+    <path d="M245 374 V235.16 q0 -5 5 -5 h48 q5 0 5 5 V374 Z" fill="#ffcc4b"><title>$94,634,027.66</title></path>
+    <text x="274" y="217.16" font-size="20" font-weight="600" fill="#f7fafc" text-anchor="middle">94.63</text>
+    <text x="274" y="411" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="middle">Mar</text>
+    <path d="M339 374 V237.71 q0 -5 5 -5 h48 q5 0 5 5 V374 Z" fill="#ffcc4b"><title>$92,956,843.11</title></path>
+    <text x="368" y="219.71" font-size="20" font-weight="600" fill="#f7fafc" text-anchor="middle">92.96</text>
+    <text x="368" y="411" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="middle">Apr</text>
+    <path d="M433 374 V224.32 q0 -5 5 -5 h48 q5 0 5 5 V374 Z" fill="#ffcc4b"><title>$101,765,282.92</title></path>
+    <text x="462" y="206.32" font-size="20" font-weight="600" fill="#f7fafc" text-anchor="middle">101.77</text>
+    <text x="462" y="411" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="middle">May</text>
+    <path d="M591 49 L603 37 L616 45 L630 33" fill="none" stroke="#5be4c1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="646" y="49" font-size="19" font-weight="700" fill="#5be4c1" text-anchor="start" letter-spacing="1.9">PASSENGERS PER ELIGIBLE TRIP</text>
+    <text x="588" y="108" font-size="49" font-weight="700" fill="#f7fafc" text-anchor="start">1.2610 – 1.4541</text>
+    <text x="590" y="148" font-size="21" font-weight="400" fill="#c1ceda" text-anchor="start">Hourly averages in May  ·  Local pickup time</text>
+    <text x="637" y="380" font-size="19" font-weight="400" fill="#c1ceda" text-anchor="end">1.25</text>
+    <path d="M658 374 L1154 374" stroke="#334657" stroke-width="1.5"/>
+    <text x="637" y="300" font-size="19" font-weight="400" fill="#c1ceda" text-anchor="end">1.35</text>
+    <path d="M658 294 L1154 294" stroke="#334657" stroke-width="1.5"/>
+    <text x="637" y="220" font-size="19" font-weight="400" fill="#c1ceda" text-anchor="end">1.45</text>
+    <path d="M658 214 L1154 214" stroke="#334657" stroke-width="1.5"/>
+    <text x="658" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">00</text>
+    <text x="722.7" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">03</text>
+    <text x="787.39" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">06</text>
+    <text x="852.09" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">09</text>
+    <text x="916.78" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">12</text>
+    <text x="981.48" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">15</text>
+    <text x="1046.17" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">18</text>
+    <text x="1110.87" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">21</text>
+    <text x="1154" y="411" font-size="20" font-weight="400" fill="#c1ceda" text-anchor="middle">23</text>
+    <polyline fill="none" stroke="#5be4c1" stroke-width="4" stroke-linejoin="round" points="658,232.48 679.57,225.04 701.13,210.72 722.7,213.28 744.26,250.88 765.83,347.28 787.39,365.2 808.96,348.8 830.52,337.68 852.09,324.56 873.65,296.24 895.22,284.56 916.78,273.52 938.35,266.16 959.91,262.16 981.48,252.72 1003.04,255.12 1024.61,262.16 1046.17,267.04 1067.74,260.08 1089.3,253.2 1110.87,238.4 1132.43,232.16 1154,236.32"/>
+    <circle cx="658" cy="232.48" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>00:00 · 1.4269</title></circle>
+    <circle cx="679.57" cy="225.04" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>01:00 · 1.4362</title></circle>
+    <circle cx="701.13" cy="210.72" r="6.4" fill="#0e1e2c" stroke="#5be4c1" stroke-width="3.7"><title>02:00 · 1.4541</title></circle>
+    <circle cx="722.7" cy="213.28" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>03:00 · 1.4509</title></circle>
+    <circle cx="744.26" cy="250.88" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>04:00 · 1.4039</title></circle>
+    <circle cx="765.83" cy="347.28" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>05:00 · 1.2834</title></circle>
+    <circle cx="787.39" cy="365.2" r="6.4" fill="#0e1e2c" stroke="#5be4c1" stroke-width="3.7"><title>06:00 · 1.2610</title></circle>
+    <circle cx="808.96" cy="348.8" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>07:00 · 1.2815</title></circle>
+    <circle cx="830.52" cy="337.68" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>08:00 · 1.2954</title></circle>
+    <circle cx="852.09" cy="324.56" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>09:00 · 1.3118</title></circle>
+    <circle cx="873.65" cy="296.24" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>10:00 · 1.3472</title></circle>
+    <circle cx="895.22" cy="284.56" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>11:00 · 1.3618</title></circle>
+    <circle cx="916.78" cy="273.52" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>12:00 · 1.3756</title></circle>
+    <circle cx="938.35" cy="266.16" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>13:00 · 1.3848</title></circle>
+    <circle cx="959.91" cy="262.16" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>14:00 · 1.3898</title></circle>
+    <circle cx="981.48" cy="252.72" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>15:00 · 1.4016</title></circle>
+    <circle cx="1003.04" cy="255.12" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>16:00 · 1.3986</title></circle>
+    <circle cx="1024.61" cy="262.16" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>17:00 · 1.3898</title></circle>
+    <circle cx="1046.17" cy="267.04" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>18:00 · 1.3837</title></circle>
+    <circle cx="1067.74" cy="260.08" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>19:00 · 1.3924</title></circle>
+    <circle cx="1089.3" cy="253.2" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>20:00 · 1.4010</title></circle>
+    <circle cx="1110.87" cy="238.4" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>21:00 · 1.4195</title></circle>
+    <circle cx="1132.43" cy="232.16" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>22:00 · 1.4273</title></circle>
+    <circle cx="1154" cy="236.32" r="3.8" fill="#5be4c1" stroke="#5be4c1" stroke-width="1"><title>23:00 · 1.4221</title></circle>
+    <text x="701.13" y="191" font-size="20" font-weight="700" fill="#5be4c1" text-anchor="middle">02:00</text>
+    <text x="828.39" y="365" font-size="20" font-weight="700" fill="#5be4c1" text-anchor="start">06:00</text>
+  </g>
+</svg>

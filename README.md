@@ -1,128 +1,126 @@
-# NYC Yellow Taxi · January to May 2023
+# NYC Yellow Taxi · January–May 2023
 
-This project loads five monthly files from the [NYC TLC](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page)
-into Delta with PySpark and exposes a table for SQL queries. Both analyses cover the Yellow fleet.
+A PySpark pipeline turns five [NYC TLC](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) files into a Delta Lake table of **16,186,282 trips**. Both analyses cover Yellow taxis only. SQL and PySpark calculate the same metrics from one published snapshot.
 
-[SQL queries](analysis/answers.sql) · [Results by month and by hour](analysis/answers.md) · [Batch pipeline](src/batch/pipeline.py) · [Repository layout](#repository-layout) · [Operations and SDP comparison](docs/operations.md)
+[Full results](analysis/answers.md) · [SQL](analysis/answers.sql) · [PySpark](analysis/answers.py) · [Pipeline](#from-parquet-to-gold) · [Run the project](#running-on-databricks) · [Execution evidence](docs/operations.md#evidence-from-2026-12-18)
 
-## Results
+[![Monthly charges averaged $90,120,269.65. In May, passengers per eligible trip peaked at 1.4541 at 02:00 and fell to 1.2610 at 06:00. Open the full tables.](docs/trip-metrics.svg)](analysis/answers.md)
 
-| Question | Result and interpretation |
-|---|---|
-| What was the average amount received per month? | **US$ 90,120,269.65 per month.** `total_amount` is summed per pickup month and the five monthly totals are averaged. The average amount per trip would be US$ 27.84. |
-| What was the average number of passengers per pickup hour in May? | The [24-hour table](analysis/answers.md#2-average-passengers-per-hour-of-the-day-may-2023) ranges from **1.2610 at 06h** to **1.4541 at 02h**. The overall average was 1.3830 passengers per eligible trip. |
+## How much did the fleet charge per month?
 
-On 2026-12-18, the five real files were loaded from scratch, and the current code
-(identity `96a0305b…`, 34 files) then ran again on the loaded tables. The batch checks found
-0 mismatches in 20 criteria. The SDP pipeline produced the same Bronze, Silver and Gold as the
-batch pipeline. The scenario suite passed all 66 tests.
-[Evidence and known limits](docs/operations.md#evidence-from-2026-12-18).
+**$90,120,269.65 per month** on average. The [monthly totals](analysis/answers.md#1-average-of-the-monthly-total_amount-totals) sum to $450,601,348.23. Each month has equal weight, and [all five must have data](analysis/answers.py#L20-L35). Dividing by trips gives $27.84 per ride.
 
-### What the exploration changed
+February had the lowest total, yet it averaged **4.73% more per day** than January ($2.80 million over 28 days versus $2.67 million over 31).
 
-- **Reference date.** Of the 16,186,386 trips read, 104 fell outside the period and 333 pickups
-  in the period came in another month's file. The April file alone brought 41 March pickups.
-  That is why the local pickup time is used and all five files are required.
-- **Negative amounts.** The 141,407 negative records were kept. Excluding them would raise the
-  monthly average by US$ 697,660.95. The amount charged as recorded by the TLC is used, without
-  inferring net revenue. The PySpark calculation requires each of the five months to have at least
-  one amount filled in.
-- **Passenger count.** In May, 101,796 records have a null count and 59,725 have zero.
-  3,352,124 of 3,513,645 trips (95.40%) are eligible. Coverage drops to 89.50% at 04h.
-  Treating zero as a valid count would lower the overall average to 1.3588.
-- **Trip identity.** The source provides no confirmed unique key. Even identical rows are kept.
-  Replay control works on the whole file.
+The [TLC data dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionary_trip_records_yellow.pdf) defines `total_amount` as the charge to the passenger. It excludes cash tips and cannot establish net earnings. The sum retains all 141,407 negative amounts. Removing them would raise the monthly average by **$697,660.95**.
 
-## How the data reaches the consumer
+## How did passengers per trip vary by hour in May?
 
-```text
-TLC → landing (original Parquet) → Bronze (versions) → Silver (pickups in the period)
-                                                          ↓ quality checks per file
-                                                    Gold → SQL queries
-```
+Across the [24 hourly averages](analysis/answers.md#2-average-passengers-per-hour-of-the-day-may-2023), **02:00** had the most passengers per trip and **18:00** had the most trips. Each hour groups all May pickups in New York local time.
 
-The [batch pipeline](src/batch/pipeline.py) is the main path. For five historical months, rebuilding Silver
-and Gold in full keeps corrections that cross months simple. SDP is an experiment independent of the answers.
+| Pickup hour | All trips | Eligible trips | Passengers per eligible trip | Coverage |
+|:--|--:|--:|--:|--:|
+| 02:00 · Highest average | 39,692 | 37,614 | **1.4541** | 94.76% |
+| 06:00 · Lowest average | 49,490 | 45,887 | **1.2610** | 92.72% |
+| 18:00 · Most trips | 250,490 | 240,225 | **1.3837** | 95.90% |
+| **All of May** | **3,513,645** | **3,352,124** | **1.3830** | **95.40%** |
 
-1. [Landing](src/landing.py) downloads and verifies the five Parquet files before the first Bronze write.
-   The [manifest](config/manifest.json) pins the files used to reproduce the results.
-   A missing or changed file stops the batch.
-2. [Bronze](src/batch/bronze.py) inserts each (file, SHA-256) pair once across sequential runs.
-   It normalizes names and types. January, for example, stores `passenger_count` as `DOUBLE`.
-3. [Silver](src/batch/silver.py) selects the manifest versions and uses the pickup interval from
-   January 1 inclusive to June 1 exclusive. Fractional counts block the cast to integer.
-4. [Quality](src/batch/quality.py) checks the Parquet and Bronze counts and compares window counts
-   and sums with Silver. Any failure keeps the previous Gold.
-5. [Gold](src/batch/gold.py) is written from the Silver version validated by the same run.
-   The publication log records the validated Silver and the published Gold.
+May’s average is **4,636,023 passengers ÷ 3,352,124 eligible trips**. The calculation treats 101,796 nulls and 59,725 zeros as unknown counts. Including zeros would lower the mean to **1.3588**.
 
-The `workspace.ifood_case.gold_trips` table contains `VendorID`, `passenger_count`, `total_amount`,
-`tpep_pickup_datetime` and `tpep_dropoff_datetime`. To reproduce a result, read the version of the latest
-`published` event, as the [analysis job](analysis/run_analysis.py) does.
+Coverage is the share of trips included in the average. At **04:00** it fell to **89.50%**, leaving more than one in ten trips unrepresented.
 
-## Repository layout
+## Why the pickup date matters
 
-```text
-analysis/               answers to the two questions
-  answers.sql           SQL queries
-  answers.py            the same answers in PySpark, used as a cross-check
-  answers.md            results by month and by hour, copied from the analysis job
-  report.py             formats answers.md
-  run_analysis.py       analysis job
-src/                    pipeline code
-  landing.py            1. download and verify the files
-  batch/bronze.py       2. Bronze
-  batch/silver.py       3. Silver
-  batch/quality.py      4. quality checks per file
-  batch/gold.py         5. Gold and publication log
-  batch/pipeline.py     runs steps 1 to 5
-  batch/config.py       configuration and manifest loading
-  sdp/                  the same steps in Spark Declarative Pipelines, for comparison
-  run_batch.py          entry point of the batch job
-  stage_sdp_files.py    entry point of the SDP download task
-  identity.py           code hash printed at the start of each Python task
-config/                 manifest.json (approved files), batch.json, sdp.json
-validation/             acceptance checks and the batch × SDP comparison
-tests/                  pytest scenarios
-docs/operations.md      jobs, failures, evidence and known limits
-databricks.yml          jobs, pipelines, schemas and Volumes (Databricks Asset Bundle)
-```
+The April file contains **41 March pickups**. In total, [333 in-range trips landed in another month’s file](validation/check_acceptance.py#L236-L256). Assigning a trip to the wrong month can distort two totals while leaving the five-month average unchanged.
+
+A [regression test](tests/test_batch.py#L295-L308) corrects a March 31 trip in the April file from $10 to $12. March rises from $40 to $42 and April stays at $40. Rebuilding the entire pickup window handles this case without tracking which months each file affects.
+
+## From Parquet to Gold
+
+The [batch workflow](src/batch/pipeline.py#L23-L39) produces the report. [Spark Declarative Pipelines (SDP)](src/sdp/pipeline.py) runs separately for comparison. Both [verify all five downloads](src/landing.py) against a [manifest](config/manifest.json) before writing Bronze.
+
+| Layer | Batch · published results | SDP · comparison |
+|:--|:--|:--|
+| [Bronze](src/batch/bronze.py) | Append each filename and SHA-256 pair once across sequential runs | One Auto Loader flow per staged file version |
+| [Silver](src/batch/silver.py) | Rebuild from approved versions using local pickup time | Materialized view over approved versions |
+| [Checks](src/batch/quality.py) | Reconcile row counts and in-range amounts per file before publishing | [Validate each file version](src/sdp/transformations.py) and recheck the rules in the Gold query |
+| [Gold](src/batch/gold.py) | Write the validated Silver snapshot and record the published Gold version | Read the current materialized view |
+
+Bronze holds **16,186,386** rows. Silver excludes 104 pickups outside the window from January 1 (inclusive) to June 1 (exclusive). Both paths preserve identical rows because the source has no confirmed unique trip key.
+
+The consumer table `workspace.ifood_case.gold_trips` exposes `VendorID`, `passenger_count`, `total_amount`, `tpep_pickup_datetime` and `tpep_dropoff_datetime`. Both timestamps are `TIMESTAMP_NTZ`.
+
+Writing Gold and logging publication are separate commits. The [analysis job](analysis/run_analysis.py) reads the version from the latest `published` event, so an unconfirmed write cannot change the report. The [saved results](analysis/answers.md) used Gold version 2.
+
+### Did the pipelines agree?
+
+**All three layers matched.** The [comparison](validation/compare_pipelines.py) checked column order and types, then ran `EXCEPT ALL` both ways to preserve duplicates. Only ingestion timestamps in Bronze and Silver were excluded. Since both paths share some rules, [DuckDB reference values](validation/check_acceptance.py#L49-L57) provide an independent check.
+
+With unchanged inputs, SDP skipped Silver but recomputed validation and Gold. The final batch job took **55 seconds** and SDP took **1 minute 57 seconds**. Batch keeps corrections and versioned reads simple for these five months. The [timings](docs/operations.md#evidence-from-2026-12-18) alone cannot establish cost or scalability.
 
 ## Running on Databricks
 
-Use an authenticated CLI with access to Unity Catalog, jobs and serverless pipelines. Read the
-[prerequisites and deploy effects](docs/operations.md) before the first run.
-From the project root, replace `<profile>` with the CLI profile. Create the schema and the Volume only if they are missing.
+**No workspace needed for review.** Read the [job output](analysis/answers.md) alongside the [SQL queries](analysis/answers.sql).
+
+For a rerun, use an authenticated Databricks CLI profile, Unity Catalog with the `workspace` catalog, serverless jobs and pipelines, and HTTPS access to TLC. The [bundle](databricks.yml) also deploys test and SDP resources. Check [permissions and prerequisites](docs/operations.md#environment) first. Setup in an empty workspace remains unverified.
+
+From the repository root, replace `<profile>` with your profile name. Create the batch schema and Volume only if missing.
 
 ```bash
 databricks schemas create ifood_case workspace --profile <profile>
 databricks volumes create workspace ifood_case landing MANAGED --profile <profile>
+```
 
+Deploy, publish a batch and generate the report.
+
+```bash
 databricks bundle validate --profile <profile>
 databricks bundle deploy --profile <profile>
 databricks bundle run batch_workflow --profile <profile>
 databricks bundle run analysis --profile <profile>
 ```
 
-The `analysis` job prints both answers and compares SQL and PySpark on the same Gold version.
-The optional `batch_checks` job compares the results with external reference values for the five files.
+Open the `analyze_trips` task log and look for `begin answers.md`. The [analysis](analysis/run_analysis.py) runs every SQL block and checks the results against PySpark. To run a block manually, replace `{gold}` with the versioned source printed in your report.
 
-## Tests
+## Verification
 
-To check landing with synthetic Parquet files, manifest parsing and parts of the report
-without starting Spark, use Python 3.12 in a virtual environment.
+The [December 18 runs](docs/operations.md#evidence-from-2026-12-18) used Spark 4.2.0. The first load ran before the final module split. The final code ran against populated tables with the same five files.
+
+| Check | Recorded result |
+|:--|:--|
+| [SQL and PySpark on the same Gold version](analysis/answers.md#internal-cross-check) | 5 comparisons passed |
+| [Acceptance checks on real files](validation/check_acceptance.py) | 20 batch and 19 SDP criteria, zero mismatches |
+| [Synthetic scenarios](tests/) including [replay](tests/test_batch.py#L54), [corrections](tests/test_batch.py#L83) and [failed validation](tests/test_batch.py#L395) | 66 passed on Databricks |
+
+<details>
+<summary>Run local checks or reproduce the Databricks comparisons</summary>
+
+Use a Python 3.12 virtual environment for the subset that runs without a Spark session.
 
 ```bash
 python -m pip install -r requirements.txt
 python -m pytest -q -m "not spark"
 ```
 
-The [full suite](tests/) covers Delta writes, replays, file corrections, validation failures
-and real updates of a test pipeline. On Databricks, run `databricks bundle run scenario_tests --profile <profile>`.
-The [validation limits](docs/operations.md) separate local tests from the recorded runs.
+The recorded local run passed 23 tests and deselected 43. To check the source fingerprint against the [report](analysis/answers.md), run the following from the repository root.
 
-## Use of AI
+```bash
+python -c "from src.identity import print_code_identity; print_code_identity('.')"
+```
 
-AI agents took part in exploring the Parquet files, proposed architecture alternatives and
-implemented a substantial part of the code and tests. AI review also consolidated the ingestion
-of both pipelines and compared query results with synthetic examples.
+The replay checks need two consecutive runs with unchanged inputs. Run batch once more after the initial load, then run SDP twice before comparing both pipelines. See [job outputs](docs/operations.md#jobs-and-outputs) and [known limits](docs/operations.md#known-limits).
+
+```bash
+databricks bundle run batch_workflow --profile <profile>
+databricks bundle run batch_checks --profile <profile>
+databricks bundle run sdp_workflow --profile <profile>
+databricks bundle run sdp_workflow --profile <profile>
+databricks bundle run sdp_checks --profile <profile>
+databricks bundle run scenario_tests --profile <profile>
+```
+
+</details>
+
+### Use of AI
+
+AI agents helped explore the Parquet files, evaluate design alternatives and implement substantial parts of both pipelines and the tests. They also reviewed queries against synthetic examples and prepared documentation and charts.
