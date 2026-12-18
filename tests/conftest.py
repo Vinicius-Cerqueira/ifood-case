@@ -1,17 +1,16 @@
-"""Fixtures dos testes de cenário.
+"""Isolated scenario fixtures for local Spark and Databricks.
 
-No Databricks (variáveis IFOOD_TESTE_BASE e IFOOD_TESTE_SCHEMA definidas pelo executor),
-os arquivos ficam num subdiretório do Volume e as tabelas no schema do case, com nomes
-únicos por teste. Fora do Databricks, usa Spark local com Delta e diretório temporário
-(caminho preparado, ainda não executado).
-"""
+Use unique table and file names. The serverless test job sets IFOOD_TEST_BASE and
+IFOOD_TEST_SCHEMA. Otherwise use local Delta and the pytest temporary directory."""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -23,14 +22,34 @@ import pytest
 
 from batch.config import Config
 
-EM_DATABRICKS = "IFOOD_TESTE_BASE" in os.environ
+ON_DATABRICKS = "IFOOD_TEST_BASE" in os.environ
+
+
+@pytest.fixture
+def truncate_download(monkeypatch):
+    """Interrupt the selected file transfer without changing its declared size."""
+    original = urllib.request.urlopen
+
+    def truncate(path):
+        content = path.read_bytes()
+
+        def open_file(request, *args, **kwargs):
+            if request.full_url == path.resolve().as_uri():
+                response = io.BytesIO(content[: len(content) // 2])
+                response.headers = {"Content-Length": str(len(content))}
+                return response
+            return original(request, *args, **kwargs)
+
+        monkeypatch.setattr(urllib.request, "urlopen", open_file)
+
+    return truncate
 
 
 @pytest.fixture(scope="session")
 def spark():
     from pyspark.sql import SparkSession
 
-    if EM_DATABRICKS:
+    if ON_DATABRICKS:
         return SparkSession.builder.getOrCreate()
     from delta import configure_spark_with_delta_pip
 
@@ -43,101 +62,121 @@ def spark():
     return configure_spark_with_delta_pip(builder).getOrCreate()
 
 
-# ------------------------------------------------------------------ dados
+# Test data
 
 
-def corrida(pickup: str, total: float, passageiros=1, vendor=1, ratecode=1, taxa_aeroporto=0.0) -> dict:
-    inicio = datetime.fromisoformat(pickup)
+def trip(pickup: str, total: float, passengers=1, vendor=1, ratecode=1, airport_fee=0.0) -> dict:
+    start = datetime.fromisoformat(pickup)
     return {
         "VendorID": vendor,
-        "tpep_pickup_datetime": inicio,
-        "tpep_dropoff_datetime": inicio + timedelta(minutes=10),
-        "passenger_count": passageiros,
+        "tpep_pickup_datetime": start,
+        "tpep_dropoff_datetime": start + timedelta(minutes=10),
+        "passenger_count": passengers,
         "RatecodeID": ratecode,
         "PULocationID": 161,
         "DOLocationID": 236,
         "payment_type": 1,
         "total_amount": total,
-        "airport_fee": taxa_aeroporto,  # gravado como airport_fee ou Airport_fee conforme o estilo
+        "airport_fee": airport_fee,  # Spelling depends on the source month.
     }
 
 
-# Tipos físicos observados na origem: janeiro com DOUBLE e INT64; demais meses com INT32
-# nos IDs, INT64 em passenger_count/RatecodeID e "Airport_fee" com maiúscula.
-_TS = pa.timestamp("us")  # sem fuso: isAdjustedToUTC=false
-ESTILOS = {
-    "janeiro": [
-        ("VendorID", pa.int64()), ("tpep_pickup_datetime", _TS), ("tpep_dropoff_datetime", _TS),
-        ("passenger_count", pa.float64()), ("RatecodeID", pa.float64()),
-        ("PULocationID", pa.int64()), ("DOLocationID", pa.int64()), ("payment_type", pa.int64()),
-        ("total_amount", pa.float64()), ("airport_fee", pa.float64()),
+# Mirror January and the later physical schemas, including airport fee capitalization.
+
+_TS = pa.timestamp("us")  # Local timestamps without time zone
+SOURCE_SCHEMAS = {
+    "january": [
+        ("VendorID", pa.int64()),
+        ("tpep_pickup_datetime", _TS),
+        ("tpep_dropoff_datetime", _TS),
+        ("passenger_count", pa.float64()),
+        ("RatecodeID", pa.float64()),
+        ("PULocationID", pa.int64()),
+        ("DOLocationID", pa.int64()),
+        ("payment_type", pa.int64()),
+        ("total_amount", pa.float64()),
+        ("airport_fee", pa.float64()),
     ],
-    "padrao": [
-        ("VendorID", pa.int32()), ("tpep_pickup_datetime", _TS), ("tpep_dropoff_datetime", _TS),
-        ("passenger_count", pa.int64()), ("RatecodeID", pa.int64()),
-        ("PULocationID", pa.int32()), ("DOLocationID", pa.int32()), ("payment_type", pa.int64()),
-        ("total_amount", pa.float64()), ("Airport_fee", pa.float64()),
+    "standard": [
+        ("VendorID", pa.int32()),
+        ("tpep_pickup_datetime", _TS),
+        ("tpep_dropoff_datetime", _TS),
+        ("passenger_count", pa.int64()),
+        ("RatecodeID", pa.int64()),
+        ("PULocationID", pa.int32()),
+        ("DOLocationID", pa.int32()),
+        ("payment_type", pa.int64()),
+        ("total_amount", pa.float64()),
+        ("Airport_fee", pa.float64()),
     ],
 }
 
 
 @dataclass
-class Ambiente:
+class TestEnvironment:
     base: Path
     schema: str
-    sufixo: str
-    tabelas_criadas: list[str] = field(default_factory=list)
+    suffix: str
+    created_tables: list[str] = field(default_factory=list)
 
     def __post_init__(self):
-        self.fonte_dir = self.base / "fonte"
-        self.fonte_dir.mkdir(parents=True, exist_ok=True)
-        self.manifesto = self.base / "manifesto.json"
+        self.source_dir = self.base / "source"
+        self.source_dir.mkdir(parents=True, exist_ok=True)
+        self.manifest = self.base / "manifest.json"
 
-    def config(self, inicio: str, fim: str) -> Config:
-        nomes = {c: f"{self.schema}.t{self.sufixo}_{c}" for c in ("bronze", "silver", "gold", "publicacoes", "rejeicoes")}
-        self.tabelas_criadas = list(nomes.values())
+    def config(self, start: str, end: str) -> Config:
+        names = {
+            c: f"{self.schema}.t{self.suffix}_{c}"
+            for c in ("bronze", "silver", "gold", "publications", "rejections")
+        }
+        self.created_tables = list(names.values())
         return Config(
-            manifesto=str(self.manifesto), landing=str(self.base / "landing"),
-            inicio=date.fromisoformat(inicio), fim=date.fromisoformat(fim), **nomes,
+            manifest=str(self.manifest),
+            landing=str(self.base / "landing"),
+            start=date.fromisoformat(start),
+            end=date.fromisoformat(end),
+            **names,
         )
 
-    def fonte(self, mes: str, linhas: list[dict], estilo: str = "padrao") -> Path:
-        """Grava o arquivo de origem do mês (AAAA-MM) como a TLC o publicaria."""
-        campos = ESTILOS[estilo]
-        nomes = [n for n, _ in campos]
-        dados = {n: [l.get("airport_fee" if n == "Airport_fee" else n) for l in linhas] for n in nomes}
-        tabela = pa.table(dados, schema=pa.schema(campos))
-        caminho = self.fonte_dir / f"yellow_tripdata_{mes}.parquet"
-        pq.write_table(tabela, caminho)
-        return caminho
+    def source(self, month: str, rows: list[dict], style: str = "standard") -> Path:
+        """Write a synthetic monthly Parquet file using the corresponding source schema."""
+        fields = SOURCE_SCHEMAS[style]
+        names = [n for n, _ in fields]
+        data = {n: [row.get("airport_fee" if n == "Airport_fee" else n) for row in rows] for n in names}
+        table = pa.table(data, schema=pa.schema(fields))
+        path = self.source_dir / f"yellow_tripdata_{month}.parquet"
+        pq.write_table(table, path)
+        return path
 
-    def manifestar(self, aprovados: dict[str, Path], pendentes: dict[str, Path] | None = None) -> None:
-        """Escreve o manifesto como a revisão humana faria, com o hash atual de cada arquivo."""
-        entradas = []
-        for status, grupo in (("aprovado", aprovados), ("pendente", pendentes or {})):
-            for mes, caminho in grupo.items():
-                conteudo = Path(caminho).read_bytes()
-                entradas.append({
-                    "arquivo": f"yellow_tripdata_{mes}.parquet",
-                    "url": Path(caminho).resolve().as_uri(),
-                    "bytes": len(conteudo),
-                    "sha256": hashlib.sha256(conteudo).hexdigest(),
-                    "status": status,
-                })
-        self.manifesto.write_text(json.dumps({"versao_formato": 1, "arquivos": entradas}), encoding="utf-8")
+    def write_manifest(self, approved_files: dict[str, Path], pending: dict[str, Path] | None = None) -> None:
+        """Pin the current bytes of each test input in a temporary manifest."""
+        entries = []
+        for status, group in (("approved", approved_files), ("pending", pending or {})):
+            for month, path in group.items():
+                content = Path(path).read_bytes()
+                entries.append(
+                    {
+                        "file_name": f"yellow_tripdata_{month}.parquet",
+                        "url": Path(path).resolve().as_uri(),
+                        "bytes": len(content),
+                        "sha256": hashlib.sha256(content).hexdigest(),
+                        "status": status,
+                    }
+                )
+        self.manifest.write_text(json.dumps({"format_version": 1, "files": entries}), encoding="utf-8")
 
 
 @pytest.fixture
-def ambiente(spark, tmp_path):
-    sufixo = uuid.uuid4().hex[:10]
-    if EM_DATABRICKS:
-        base = Path(os.environ["IFOOD_TESTE_BASE"]) / sufixo
-        schema = os.environ["IFOOD_TESTE_SCHEMA"]
+def test_env(spark, tmp_path):
+    suffix = uuid.uuid4().hex[:10]
+    if ON_DATABRICKS:
+        base = Path(os.environ["IFOOD_TEST_BASE"]) / suffix
+        schema = os.environ["IFOOD_TEST_SCHEMA"]
     else:
-        base, schema = tmp_path / sufixo, "default"
-    amb = Ambiente(base=base, schema=schema, sufixo=sufixo)
-    yield amb
-    # Remove somente o que o próprio teste criou (nomes com sufixo único).
-    for tabela in amb.tabelas_criadas:
-        spark.sql(f"DROP TABLE IF EXISTS {tabela}")
+        base, schema = tmp_path / suffix, "default"
+    env = TestEnvironment(base=base, schema=schema, suffix=suffix)
+    yield env
+    # Drop only tables allocated by this test.
+    for table in env.created_tables:
+        spark.sql(f"DROP TABLE IF EXISTS {table}")
     shutil.rmtree(base, ignore_errors=True)

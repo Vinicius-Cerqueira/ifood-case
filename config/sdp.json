@@ -1,13 +1,13 @@
 {
-  "manifesto": "config/manifesto.json",
+  "manifest": "config/manifest.json",
   "landing": "/Volumes/workspace/ifood_case_sdp/landing",
-  "janela": {"inicio": "2023-01-01", "fim": "2023-06-01"},
-  "prefixo_arquivo": "yellow_tripdata_",
-  "tabelas": {
-    "bronze": "workspace.ifood_case_sdp.bronze_corridas",
-    "silver": "workspace.ifood_case_sdp.silver_corridas",
-    "gold": "workspace.ifood_case_sdp.gold_corridas",
-    "publicacoes": "workspace.ifood_case_sdp.eventos_pipeline",
-    "rejeicoes": "workspace.ifood_case_sdp.controle_rejeicoes"
+  "window": {"start": "2023-01-01", "end": "2023-06-01"},
+  "file_prefix": "yellow_tripdata_",
+  "tables": {
+    "bronze": "workspace.ifood_case_sdp.bronze_trips",
+    "silver": "workspace.ifood_case_sdp.silver_trips",
+    "gold": "workspace.ifood_case_sdp.gold_trips",
+    "publications": "workspace.ifood_case_sdp.pipeline_events",
+    "rejections": "workspace.ifood_case_sdp.rejection_log"
   }
 }

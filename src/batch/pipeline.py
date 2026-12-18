@@ -1,10 +1,7 @@
-"""Orquestração em lote: landing -> Bronze -> Silver -> validação -> registro -> Gold -> confirmação.
+"""Run the batch workflow: landing, Bronze, Silver, quality checks and Gold.
 
-Qualquer bloqueio interrompe antes de tocar a Gold; a Gold continua apontando para a
-última versão validada da Silver.
-
-Uso: python -m batch.pipeline --config config/pipeline.json   (com src/ no PYTHONPATH)
-"""
+Validate the Silver snapshot before replacing Gold. Record the completed publication
+only after the Gold write succeeds. Run with python -m batch.pipeline --config config/batch.json."""
 
 from __future__ import annotations
 
@@ -14,57 +11,38 @@ import uuid
 
 from pyspark.sql import SparkSession
 
-from batch.config import Config, PublicacaoBloqueada, carregar_config, carregar_manifesto
-from batch.ingestao import ingerir_bronze, pousar_versao, registrar_rejeicoes
-from batch.publicacao import publicar_gold, registrar_evento, validar_publicacao
-from batch.silver import reconstruir_silver
+from batch.bronze import ingest_bronze
+from batch.config import Config, PublicationBlocked, load_config
+from batch.gold import publish_gold, record_event
+from batch.quality import validate_publication
+from batch.silver import rebuild_silver
+from landing import stage_approved_files
 
 log = logging.getLogger(__name__)
 
 
-def executar(spark: SparkSession, cfg: Config, id_execucao: str | None = None) -> dict:
-    id_execucao = id_execucao or uuid.uuid4().hex
-    manifesto = {e.arquivo: e for e in carregar_manifesto(cfg.manifesto)}
-    esperados = cfg.arquivos_esperados()
-    for fora in sorted(set(manifesto) - set(esperados)):
-        log.warning("Entrada do manifesto fora da janela ignorada: %s", fora)
+def run_pipeline(spark: SparkSession, cfg: Config, run_id: str | None = None) -> dict:
+    run_id = run_id or uuid.uuid4().hex
+    staged = stage_approved_files(spark, cfg)
+    inserted = []
+    for file in staged:
+        if ingest_bronze(spark, cfg, file.file_name, file.sha256, file.path):
+            inserted.append(file.file_name)
 
-    bloqueios, rejeicoes, aprovadas, inseridas, linhas_origem = [], [], [], [], {}
-    try:
-        for arquivo in esperados:
-            entrada = manifesto.get(arquivo)
-            if entrada is None:
-                bloqueios.append(f"{arquivo}: lote ausente do manifesto")
-                continue
-            pouso = pousar_versao(entrada, cfg.landing)
-            if pouso.bloqueio:
-                bloqueios.append(pouso.bloqueio)
-                if pouso.rejeicao:
-                    rejeicoes.append(pouso.rejeicao)
-                continue
-            if ingerir_bronze(spark, cfg, arquivo, pouso.sha256_obtido, pouso.caminho):
-                inseridas.append(arquivo)
-            aprovadas.append((arquivo, pouso.sha256_obtido))
-            linhas_origem[(arquivo, pouso.sha256_obtido)] = pouso.linhas_arquivo
-    finally:
-        # Grava as rejeições já detectadas mesmo que outro arquivo falhe com erro inesperado.
-        if rejeicoes:
-            registrar_rejeicoes(spark, cfg.rejeicoes, rejeicoes)
-    if bloqueios:
-        raise PublicacaoBloqueada(bloqueios)
-
-    versao_silver = reconstruir_silver(spark, cfg, aprovadas)
-    lotes = validar_publicacao(spark, cfg, aprovadas, versao_silver, linhas_origem)
-    registrar_evento(spark, cfg, "validada", id_execucao, versao_silver, lotes=lotes)
-    versao_publicada, versao_gold = publicar_gold(spark, cfg)
-    registrar_evento(spark, cfg, "publicada", id_execucao, versao_publicada, versao_gold=versao_gold)
+    source_rows = {(file.file_name, file.sha256): file.file_rows for file in staged}
+    approved = list(source_rows)
+    silver_version = rebuild_silver(spark, cfg, approved)
+    batches = validate_publication(spark, cfg, approved, silver_version, source_rows)
+    record_event(spark, cfg, "validated", run_id, silver_version, batches=batches)
+    published_version, gold_version = publish_gold(spark, cfg, run_id=run_id)
+    record_event(spark, cfg, "published", run_id, published_version, gold_version=gold_version)
     return {
-        "id_execucao": id_execucao,
-        "bronze_inseridas": inseridas,
-        "versao_silver": versao_silver,
-        "versao_silver_publicada": versao_publicada,
-        "versao_gold": versao_gold,
-        "lotes": lotes,
+        "run_id": run_id,
+        "bronze_inserted": inserted,
+        "silver_version": silver_version,
+        "published_silver_version": published_version,
+        "gold_version": gold_version,
+        "batches": batches,
     }
 
 
@@ -76,11 +54,11 @@ def main(argv: list[str] | None = None) -> None:
     spark = SparkSession.builder.getOrCreate()
     log.info("spark.version=%s", spark.version)
     try:
-        resultado = executar(spark, carregar_config(args.config))
-    except PublicacaoBloqueada as erro:
-        log.error("%s", erro)
+        result = run_pipeline(spark, load_config(args.config))
+    except PublicationBlocked as error:
+        log.error("%s", error)
         raise
-    log.info("Publicação concluída: %s", resultado)
+    log.info("Publication completed: %s", result)
 
 
 if __name__ == "__main__":

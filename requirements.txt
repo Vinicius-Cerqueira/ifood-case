@@ -1,8 +1,7 @@
-# Execução local dos testes (preparada, ainda não verificada localmente).
-# Medido no job serverless (ambiente 5): servidor Spark 4.2.0; cliente pyspark (Spark Connect) 4.1.0.
-# pyspark segue a versão do servidor. delta-spark 4.5.0 declara pyspark >=4.1.0,<=4.3.0 no PyPI;
-# a tabela de compatibilidade publicada do Delta não lista Spark 4.2, então a combinação é hipótese.
+# Local tests with Python 3.12. The bundle sets the Databricks dependencies.
+# The no-JVM group imports PySpark types but does not create a session.
 pyspark==4.2.0
 delta-spark==4.5.0
 pyarrow==21.0.0
+numpy>=1.26,<3
 pytest==8.3.5

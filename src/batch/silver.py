@@ -1,76 +1,88 @@
-"""Silver: reconstrução integral a partir das versões aprovadas na Bronze.
+"""Rebuild Silver from approved file versions, preserving duplicate rows.
 
-- tipos normalizados (inteiros como BIGINT, airport_fee com nome único);
-- DOUBLE -> BIGINT só quando todos os valores são inteiros; caso contrário bloqueia;
-- janela [inicio, fim) pelo embarque, no relógio local gravado na origem (TIMESTAMP_NTZ);
-- sem deduplicação e sem particionamento físico.
-"""
+Filter by local pickup time and normalize integer fields without loss. The table is
+replaced in full and has no explicit physical partitioning."""
 
 from __future__ import annotations
 
+from datetime import date
 from functools import reduce
 
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from batch.config import Config, PublicacaoBloqueada
-from batch.ingestao import COLUNAS_BRONZE, COLUNAS_LINHAGEM
+from batch.bronze import BRONZE_COLUMNS, LINEAGE_COLUMNS
+from batch.config import Config, PublicationBlocked
 
-COLUNAS_SILVER: dict[str, str] = {
-    **COLUNAS_BRONZE,
+SILVER_COLUMNS: dict[str, str] = {
+    **BRONZE_COLUMNS,
     "passenger_count": "BIGINT",
     "RatecodeID": "BIGINT",
 }
-LIMITE_BIGINT = 9.223372036854775807e18
+BIGINT_LIMIT = float(2**63)
 
 
-def filtro_janela(cfg: Config) -> Column:
-    inicio = F.lit(f"{cfg.inicio.isoformat()} 00:00:00").cast("timestamp_ntz")
-    fim = F.lit(f"{cfg.fim.isoformat()} 00:00:00").cast("timestamp_ntz")
+def pickup_between(start: date, end: date) -> Column:
+    """Select local New York pickups in [start, end), independent of the Spark time zone."""
+    lower = F.lit(f"{start.isoformat()} 00:00:00").cast("timestamp_ntz")
+    upper = F.lit(f"{end.isoformat()} 00:00:00").cast("timestamp_ntz")
     pickup = F.col("tpep_pickup_datetime")
-    return (pickup >= inicio) & (pickup < fim)
+    return (pickup >= lower) & (pickup < upper)
 
 
-def filtro_versoes(aprovadas: list[tuple[str, str]]) -> Column:
-    if not aprovadas:
-        raise PublicacaoBloqueada(["nenhuma versão aprovada para reconstruir a Silver"])
+def pickup_window(cfg: Config) -> Column:
+    return pickup_between(cfg.start, cfg.end)
+
+
+def version_filter(approved: list[tuple[str, str]]) -> Column:
+    if not approved:
+        raise PublicationBlocked(["no approved version to rebuild Silver"])
     return reduce(
         lambda a, b: a | b,
-        [(F.col("arquivo_origem") == arq) & (F.col("sha256") == sha) for arq, sha in aprovadas],
+        [(F.col("source_file") == filename) & (F.col("sha256") == sha) for filename, sha in approved],
     )
 
 
-def bronze_aprovada(spark: SparkSession, cfg: Config, aprovadas: list[tuple[str, str]]) -> DataFrame:
-    return spark.table(cfg.bronze).where(filtro_versoes(aprovadas))
+def approved_bronze(spark: SparkSession, cfg: Config, approved: list[tuple[str, str]]) -> DataFrame:
+    return spark.table(cfg.bronze).where(version_filter(approved))
 
 
-def conferir_inteiros(df: DataFrame) -> None:
-    """Bloqueia se alguma coluna DOUBLE destinada a BIGINT tem valor não inteiro, NaN ou fora da faixa."""
-    colunas = [c for c, t in COLUNAS_SILVER.items() if t == "BIGINT" and COLUNAS_BRONZE[c] == "DOUBLE"]
-    contagens = df.agg(*[
-        F.sum(
-            F.when(
-                F.col(c).isNotNull()
-                & (F.isnan(c) | (F.abs(c) >= LIMITE_BIGINT) | ((F.col(c) % 1) != 0)),
-                1,
-            ).otherwise(0)
-        ).alias(c)
-        for c in colunas
-    ]).first().asDict()
-    problemas = [f"{c}: {n} valores não inteiros; conversão para BIGINT perderia informação"
-                 for c, n in contagens.items() if n]
-    if problemas:
-        raise PublicacaoBloqueada(problemas)
+def integer_violations() -> dict[str, Column]:
+    """Flag fractional, NaN and out-of-range values before converting DOUBLE to BIGINT."""
+    checks = {}
+    for name, target in SILVER_COLUMNS.items():
+        if target == "BIGINT" and BRONZE_COLUMNS[name] == "DOUBLE":
+            value = F.col(name)
+            checks[name] = value.isNotNull() & (
+                F.isnan(value) | (F.abs(value) >= BIGINT_LIMIT) | ((value % 1) != 0)
+            )
+    return checks
 
 
-def versao_atual(spark: SparkSession, tabela: str) -> int:
-    return int(spark.sql(f"DESCRIBE HISTORY {tabela} LIMIT 1").first()["version"])
+def validate_integers(df: DataFrame) -> None:
+    counts = [F.count(F.when(invalid, 1)).alias(name) for name, invalid in integer_violations().items()]
+    totals = df.agg(*counts).first().asDict()
+    issues = [
+        f"{c}: {n} non-integer values; casting to BIGINT would lose information"
+        for c, n in totals.items()
+        if n
+    ]
+    if issues:
+        raise PublicationBlocked(issues)
 
 
-def reconstruir_silver(spark: SparkSession, cfg: Config, aprovadas: list[tuple[str, str]]) -> int:
-    """Reescreve a Silver por inteiro e devolve a versão Delta gerada (ainda não validada)."""
-    origem = bronze_aprovada(spark, cfg, aprovadas).where(filtro_janela(cfg))
-    conferir_inteiros(origem)
-    colunas = [F.col(c).cast(t).alias(c) for c, t in COLUNAS_SILVER.items()] + list(COLUNAS_LINHAGEM)
-    origem.select(*colunas).write.mode("overwrite").saveAsTable(cfg.silver)
-    return versao_atual(spark, cfg.silver)
+def project_silver(df: DataFrame) -> DataFrame:
+    columns = [F.col(name).cast(dtype).alias(name) for name, dtype in SILVER_COLUMNS.items()]
+    return df.select(*columns, *LINEAGE_COLUMNS)
+
+
+def current_version(spark: SparkSession, table: str) -> int:
+    return int(spark.sql(f"DESCRIBE HISTORY {table} LIMIT 1").first()["version"])
+
+
+def rebuild_silver(spark: SparkSession, cfg: Config, approved: list[tuple[str, str]]) -> int:
+    """Replace Silver and return its Delta version for subsequent validation."""
+    source = approved_bronze(spark, cfg, approved).where(pickup_window(cfg))
+    validate_integers(source)
+    project_silver(source).write.mode("overwrite").saveAsTable(cfg.silver)
+    return current_version(spark, cfg.silver)

@@ -1,17 +1,16 @@
-# Dados: nunca versionar arquivos de dados nem saídas de execução
+# Data: never commit data files or run outputs
 *.parquet
 *.csv
 *.json.gz
 *.zip
 data/
-dados/
-resultados/
+results/
 spark-warehouse/
 metastore_db/
 derby.log
 *.crc
 
-# Segredos e credenciais
+# Secrets and credentials
 .databrickscfg
 .env
 .env.*
@@ -29,7 +28,7 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Ferramentas
+# Tools
 .databricks/
 .idea/
 .vscode/

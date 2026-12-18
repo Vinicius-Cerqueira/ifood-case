@@ -1,20 +1,8 @@
-# Definição versionada dos jobs (serverless).
-# O workspace vem do perfil da CLI (--profile); nenhum caminho pessoal fica no repositório.
-#
-#   databricks bundle validate --profile <perfil>
-#   databricks bundle deploy   --profile <perfil>
-#   databricks bundle run testes_cenarios     --profile <perfil>
-#   databricks bundle run pipeline_lote       --profile <perfil>
-#   databricks bundle run conferencia_aceite  --profile <perfil>
-#   databricks bundle run analises            --profile <perfil>
-#   databricks bundle run pipeline_sdp        --profile <perfil>
-#   databricks bundle run verificacao_sdp     --profile <perfil>
-#   databricks bundle destroy  --profile <perfil>   # remove só o que o bundle criou (não executado)
-#
-# O schema do case (workspace.ifood_case) e o Volume de landing não são gerenciados pelo
-# bundle; são criados antes do primeiro deploy (README, "Execução") e destroy não os apaga. Os schemas dos testes e da versão SDP (workspace.ifood_case_sdp)
-# são gerenciados pelo bundle. Não verificado: o efeito do destroy sobre esses schemas quando
-# ainda têm tabelas e sobre as tabelas criadas pelos pipelines (ver README).
+# Schemas, Volumes, pipelines and jobs of the case (serverless).
+# The workspace comes from the CLI profile (--profile); no personal path is stored in the repository.
+# The workspace.ifood_case schema and the batch landing Volume are outside the bundle: they are
+# created before the first deploy (README, "Running on Databricks") and destroy does not remove them.
+# Jobs, outputs and side effects of each run: docs/operations.md.
 
 bundle:
   name: ifood-case
@@ -28,37 +16,37 @@ targets:
 
 resources:
   schemas:
-    testes:
+    tests:
       catalog_name: workspace
-      name: ifood_case_testes
-      comment: Tabelas e arquivos temporários dos testes de cenário.
+      name: ifood_case_tests
+      comment: Temporary tables and files for scenario tests.
     schema_sdp:
       catalog_name: workspace
       name: ifood_case_sdp
-      comment: Versão SDP do case (Auto Loader na Bronze, pipeline declarativo na Silver e na Gold).
+      comment: Yellow Taxi trips processed with Auto Loader and Spark Declarative Pipelines.
 
   volumes:
-    arquivos_testes:
+    test_files:
       catalog_name: workspace
-      schema_name: ${resources.schemas.testes.name}
-      name: arquivos
+      schema_name: ${resources.schemas.tests.name}
+      name: files
       volume_type: MANAGED
     landing_sdp:
       catalog_name: workspace
       schema_name: ${resources.schemas.schema_sdp.name}
       name: landing
       volume_type: MANAGED
-      comment: Versões aprovadas pousadas pela tarefa de pouso; o Auto Loader lê daqui.
-    resultados_sdp:
+      comment: Verified TLC files for Auto Loader, organized by file name and SHA-256.
+    sdp_results:
       catalog_name: workspace
       schema_name: ${resources.schemas.schema_sdp.name}
-      name: resultados
+      name: results
       volume_type: MANAGED
-      comment: Saídas da conferência e da comparação entre motores.
+      comment: Acceptance checks and comparison results for batch and SDP.
 
   pipelines:
-    sdp:
-      name: ifood-case-sdp
+    sdp_pipeline:
+      name: nyc-yellow-taxi-bronze-to-gold
       catalog: workspace
       schema: ${resources.schemas.schema_sdp.name}
       serverless: true
@@ -67,201 +55,201 @@ resources:
       channel: CURRENT
       libraries:
         - file:
-            path: ./src/sdp/definicao_pipeline.py
+            path: ./src/sdp/pipeline.py
       configuration:
-        ifood.raiz: ${workspace.file_path}
+        ifood.root: ${workspace.file_path}
         ifood.config: ${workspace.file_path}/config/sdp.json
       event_log:
         catalog: workspace
         schema: ${resources.schemas.schema_sdp.name}
-        name: eventos_pipeline
+        name: pipeline_events
 
-    # Mesmo código, outro schema e outra configuração, gravada pelos testes antes de cada
-    # atualização; cada teste usa nomes de tabela próprios (a Bronze não aceita reinício).
-    sdp_testes:
-      name: ifood-case-sdp-testes
+    # Same code, another schema and another configuration, written by the tests before each
+    # update; every test uses its own table names (Bronze cannot be reset).
+    sdp_test_pipeline:
+      name: nyc-yellow-taxi-bronze-to-gold-test
       catalog: workspace
-      schema: ${resources.schemas.testes.name}
+      schema: ${resources.schemas.tests.name}
       serverless: true
       development: true
       continuous: false
       channel: CURRENT
       libraries:
         - file:
-            path: ./src/sdp/definicao_pipeline.py
+            path: ./src/sdp/pipeline.py
       configuration:
-        ifood.raiz: ${workspace.file_path}
-        ifood.config: /Volumes/workspace/${resources.schemas.testes.name}/${resources.volumes.arquivos_testes.name}/sdp_e2e/config.json
+        ifood.root: ${workspace.file_path}
+        ifood.config: /Volumes/workspace/${resources.schemas.tests.name}/${resources.volumes.test_files.name}/sdp_e2e/config.json
       event_log:
         catalog: workspace
-        schema: ${resources.schemas.testes.name}
-        name: eventos_pipeline_sdp
+        schema: ${resources.schemas.tests.name}
+        name: sdp_pipeline_events
 
   jobs:
-    testes_cenarios:
-      name: ifood-case-testes-cenarios
+    scenario_tests:
+      name: nyc-yellow-taxi-scenario-tests
       max_concurrent_runs: 1
       timeout_seconds: 3600
       parameters:
-        - name: filtro
+        - name: filter
           default: ""
       tasks:
-        - task_key: pytest_cenarios
-          environment_key: testes
-          max_retries: 0  # sem isso o serverless repetiu sozinho as tarefas que falharam nos testes
+        - task_key: run_scenario_tests
+          environment_key: tests
+          max_retries: 0  # Without this, serverless retried tasks that failed in the tests on its own.
           spark_python_task:
-            python_file: ./tests/executar_no_databricks.py
+            python_file: ./tests/run_on_databricks.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
               - --base
-              - /Volumes/workspace/${resources.schemas.testes.name}/${resources.volumes.arquivos_testes.name}/execucao
+              - /Volumes/workspace/${resources.schemas.tests.name}/${resources.volumes.test_files.name}/runs
               - --schema
-              - workspace.${resources.schemas.testes.name}
+              - workspace.${resources.schemas.tests.name}
               - --junit
-              - /Volumes/workspace/${resources.schemas.testes.name}/${resources.volumes.arquivos_testes.name}/resultados/pytest_{{job.run_id}}.xml
-              - --filtro
-              - "{{job.parameters.filtro}}"
-              - --pipeline-teste
-              - ${resources.pipelines.sdp_testes.id}
+              - /Volumes/workspace/${resources.schemas.tests.name}/${resources.volumes.test_files.name}/results/pytest_{{job.run_id}}.xml
+              - --filter-expr
+              - "{{job.parameters.filter}}"
+              - --test-pipeline
+              - ${resources.pipelines.sdp_test_pipeline.id}
       environments:
-        - environment_key: testes
+        - environment_key: tests
           spec:
             environment_version: "5"
             dependencies:
               - pytest==8.3.5
               - pyarrow==21.0.0
 
-    pipeline_lote:
-      name: ifood-case-pipeline-lote
-      # Trava do agendador: conferir e inserir na Bronze não é atômico.
+    batch_workflow:
+      name: nyc-yellow-taxi-batch-workflow
+      # Scheduler lock: checking and inserting into Bronze is not atomic.
       max_concurrent_runs: 1
       timeout_seconds: 7200
       tasks:
-        - task_key: pipeline
-          environment_key: pipeline
+        - task_key: run_batch_pipeline
+          environment_key: batch
           max_retries: 0
           spark_python_task:
-            python_file: ./src/executar_pipeline.py
+            python_file: ./src/run_batch.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
       environments:
-        - environment_key: pipeline
+        - environment_key: batch
           spec:
             environment_version: "5"
             dependencies:
               - pyarrow==21.0.0
 
-    # Versão SDP: o pouso confere manifesto e hash e só então a atualização do pipeline roda.
-    # Qualquer bloqueio no pouso falha a tarefa e a atualização não é disparada.
-    pipeline_sdp:
-      name: ifood-case-pipeline-sdp
+    # The first task downloads the TLC files and checks them against the manifest.
+    # If that task fails, the job does not start the pipeline update.
+    sdp_workflow:
+      name: nyc-yellow-taxi-sdp-workflow
       max_concurrent_runs: 1
       timeout_seconds: 7200
       tasks:
-        - task_key: pouso
-          environment_key: pouso
+        - task_key: download_and_verify_tlc_files
+          environment_key: staging
           max_retries: 0
           spark_python_task:
-            python_file: ./src/executar_pouso_sdp.py
+            python_file: ./src/stage_sdp_files.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
-        - task_key: atualizacao
+        - task_key: refresh_trip_tables
           max_retries: 0
           depends_on:
-            - task_key: pouso
+            - task_key: download_and_verify_tlc_files
           pipeline_task:
-            pipeline_id: ${resources.pipelines.sdp.id}
+            pipeline_id: ${resources.pipelines.sdp_pipeline.id}
             full_refresh: false
       environments:
-        - environment_key: pouso
+        - environment_key: staging
           spec:
             environment_version: "5"
             dependencies:
               - pyarrow==21.0.0
 
-    # SDP x lote linha a linha e conferência da versão SDP com as âncoras.
-    # Não altera tabelas; grava um JSON de resultado por tarefa no Volume resultados.
-    verificacao_sdp:
-      name: ifood-case-verificacao-sdp
+    # SDP vs batch row by row, and the SDP version against the reference values.
+    # Does not change tables; writes one JSON result per task to the results Volume.
+    sdp_checks:
+      name: nyc-yellow-taxi-sdp-checks
       max_concurrent_runs: 1
       timeout_seconds: 3600
       tasks:
-        - task_key: comparacao_motores
-          environment_key: verificacao
+        - task_key: compare_pipelines
+          environment_key: sdp_checks
           max_retries: 0
           spark_python_task:
-            python_file: ./validacao/comparar_motores.py
+            python_file: ./validation/compare_pipelines.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
-              - --saida
-              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.resultados_sdp.name}/comparacao_{{job.run_id}}.json
-        - task_key: conferencia_sdp
-          environment_key: verificacao
+              - --output
+              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.sdp_results.name}/comparison_{{job.run_id}}.json
+        - task_key: check_sdp_results
+          environment_key: sdp_checks
           max_retries: 0
           run_if: ALL_DONE
           depends_on:
-            - task_key: comparacao_motores
+            - task_key: compare_pipelines
           spark_python_task:
-            python_file: ./validacao/conferir_aceite.py
+            python_file: ./validation/check_acceptance.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
-              - --motor
+              - --engine
               - sdp
-              - --saida
-              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.resultados_sdp.name}/aceite_sdp_{{job.run_id}}.json
+              - --output
+              - /Volumes/workspace/${resources.schemas.schema_sdp.name}/${resources.volumes.sdp_results.name}/acceptance_sdp_{{job.run_id}}.json
       environments:
-        - environment_key: verificacao
+        - environment_key: sdp_checks
           spec:
             environment_version: "5"
             dependencies:
               - pyarrow==21.0.0
 
-    # Não altera tabelas; grava um JSON de resultado em landing/_conferencia/.
-    conferencia_aceite:
-      name: ifood-case-conferencia-aceite
+    # Does not change tables; writes one JSON result to landing/_checks/.
+    batch_checks:
+      name: nyc-yellow-taxi-batch-checks
       max_concurrent_runs: 1
       timeout_seconds: 3600
       tasks:
-        - task_key: conferencia
-          environment_key: conferencia
+        - task_key: check_batch_results
+          environment_key: batch_checks
           max_retries: 0
           spark_python_task:
-            python_file: ./validacao/conferir_aceite.py
+            python_file: ./validation/check_acceptance.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
-              - --saida
-              - /Volumes/workspace/ifood_case/landing/_conferencia/aceite_{{job.run_id}}.json
+              - --output
+              - /Volumes/workspace/ifood_case/landing/_checks/acceptance_{{job.run_id}}.json
       environments:
-        - environment_key: conferencia
+        - environment_key: batch_checks
           spec:
             environment_version: "5"
             dependencies:
               - pyarrow==21.0.0
 
-    # Respostas às perguntas do case sobre a Gold do lote, na versão do último 'publicada'.
-    # Só leitura: não altera tabelas nem grava arquivos; a saída fica no log da tarefa.
-    analises:
-      name: ifood-case-analises
+    # Answers to the case questions on the batch Gold, at the version of the latest 'published' event.
+    # Read-only: changes no tables and writes no files; the output stays in the task log.
+    analysis:
+      name: nyc-yellow-taxi-analysis
       max_concurrent_runs: 1
       timeout_seconds: 3600
       tasks:
-        - task_key: respostas
-          environment_key: analises
+        - task_key: analyze_trips
+          environment_key: analysis
           max_retries: 0
           spark_python_task:
-            python_file: ./analysis/executar_analises.py
+            python_file: ./analysis/run_analysis.py
             parameters:
-              - --raiz
+              - --root
               - ${workspace.file_path}
-              - --execucao
+              - --run-id
               - "{{job.run_id}}"
       environments:
-        - environment_key: analises
+        - environment_key: analysis
           spec:
             environment_version: "5"

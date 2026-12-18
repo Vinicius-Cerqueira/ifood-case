@@ -1,9 +1,6 @@
-"""Configuração do pipeline e leitura do manifesto de versões aprovadas.
+"""Load pipeline settings and the human-approved file manifest.
 
-O manifesto é a fonte de verdade sobre qual conteúdo (SHA-256) de cada arquivo
-está vigente. O pipeline só lê o manifesto; aprovar uma versão é uma alteração
-humana, revisada e versionada no repositório.
-"""
+Only a reviewed manifest change can select a different SHA-256 for a source file."""
 
 from __future__ import annotations
 
@@ -13,98 +10,98 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-STATUS_VALIDOS = {"pendente", "aprovado"}
+VALID_STATUSES = {"pending", "approved"}
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-class PublicacaoBloqueada(Exception):
-    """Interrompe a execução antes de publicar. Carrega todos os motivos encontrados."""
+class PublicationBlocked(Exception):
+    """Block publication and retain all reasons detected during this run."""
 
-    def __init__(self, motivos: list[str]):
-        self.motivos = list(motivos)
-        super().__init__("Publicação bloqueada:\n- " + "\n- ".join(self.motivos))
+    def __init__(self, reasons: list[str]):
+        self.reasons = list(reasons)
+        super().__init__("Publication blocked:\n- " + "\n- ".join(self.reasons))
 
 
 @dataclass(frozen=True)
-class EntradaManifesto:
-    arquivo: str
+class ManifestEntry:
+    file_name: str
     url: str
     bytes: int | None
     sha256: str
     status: str
 
     @property
-    def aprovado(self) -> bool:
-        return self.status == "aprovado"
+    def approved(self) -> bool:
+        return self.status == "approved"
 
 
 @dataclass(frozen=True)
 class Config:
-    manifesto: str
+    manifest: str
     landing: str
     bronze: str
     silver: str
     gold: str
-    publicacoes: str
-    rejeicoes: str
-    inicio: date
-    fim: date
-    prefixo_arquivo: str = "yellow_tripdata_"
+    publications: str
+    rejections: str
+    start: date
+    end: date
+    file_prefix: str = "yellow_tripdata_"
 
     def __post_init__(self):
-        if self.inicio.day != 1 or self.fim.day != 1 or self.inicio >= self.fim:
-            raise ValueError("A janela deve começar e terminar no dia 1 e ter inicio < fim.")
+        if self.start.day != 1 or self.end.day != 1 or self.start >= self.end:
+            raise ValueError("The window must start and end on the first day of a month, with start < end.")
 
-    def meses(self) -> list[str]:
-        """Meses de embarque da janela [inicio, fim), no formato AAAA-MM."""
-        meses, ano, mes = [], self.inicio.year, self.inicio.month
-        while date(ano, mes, 1) < self.fim:
-            meses.append(f"{ano:04d}-{mes:02d}")
-            ano, mes = (ano + 1, 1) if mes == 12 else (ano, mes + 1)
-        return meses
+    def months(self) -> list[str]:
+        """Return pickup months in [start, end) as YYYY-MM strings."""
+        months, year, month = [], self.start.year, self.start.month
+        while date(year, month, 1) < self.end:
+            months.append(f"{year:04d}-{month:02d}")
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        return months
 
-    def arquivos_esperados(self) -> list[str]:
-        return [f"{self.prefixo_arquivo}{m}.parquet" for m in self.meses()]
+    def expected_files(self) -> list[str]:
+        return [f"{self.file_prefix}{m}.parquet" for m in self.months()]
 
 
-def carregar_config(caminho: str | Path, raiz: str | Path | None = None) -> Config:
-    caminho = Path(caminho)
-    raiz = Path(raiz) if raiz else caminho.resolve().parent.parent
-    dados = json.loads(caminho.read_text(encoding="utf-8"))
-    tabelas = dados["tabelas"]
-    manifesto = Path(dados["manifesto"])
+def load_config(path: str | Path, root: str | Path | None = None) -> Config:
+    path = Path(path)
+    root = Path(root) if root else path.resolve().parent.parent
+    data = json.loads(path.read_text(encoding="utf-8"))
+    tables = data["tables"]
+    manifest = Path(data["manifest"])
     return Config(
-        manifesto=str(manifesto if manifesto.is_absolute() else raiz / manifesto),
-        landing=dados["landing"],
-        bronze=tabelas["bronze"],
-        silver=tabelas["silver"],
-        gold=tabelas["gold"],
-        publicacoes=tabelas["publicacoes"],
-        rejeicoes=tabelas["rejeicoes"],
-        inicio=date.fromisoformat(dados["janela"]["inicio"]),
-        fim=date.fromisoformat(dados["janela"]["fim"]),
-        prefixo_arquivo=dados.get("prefixo_arquivo", "yellow_tripdata_"),
+        manifest=str(manifest if manifest.is_absolute() else root / manifest),
+        landing=data["landing"],
+        bronze=tables["bronze"],
+        silver=tables["silver"],
+        gold=tables["gold"],
+        publications=tables["publications"],
+        rejections=tables["rejections"],
+        start=date.fromisoformat(data["window"]["start"]),
+        end=date.fromisoformat(data["window"]["end"]),
+        file_prefix=data.get("file_prefix", "yellow_tripdata_"),
     )
 
 
-def carregar_manifesto(caminho: str | Path) -> list[EntradaManifesto]:
-    """Lê e valida o manifesto. Formato inválido interrompe a execução."""
-    dados = json.loads(Path(caminho).read_text(encoding="utf-8"))
-    entradas, vistos = [], set()
-    for item in dados["arquivos"]:
-        entrada = EntradaManifesto(
-            arquivo=item["arquivo"],
+def load_manifest(path: str | Path) -> list[ManifestEntry]:
+    """Reject malformed entries and duplicate file names before processing any files."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries, seen = [], set()
+    for item in data["files"]:
+        entry = ManifestEntry(
+            file_name=item["file_name"],
             url=item["url"],
             bytes=item.get("bytes"),
             sha256=item["sha256"].lower(),
             status=item["status"],
         )
-        if entrada.arquivo in vistos:
-            raise ValueError(f"Arquivo repetido no manifesto: {entrada.arquivo}")
-        if not _SHA256.match(entrada.sha256):
-            raise ValueError(f"SHA-256 inválido no manifesto para {entrada.arquivo}")
-        if entrada.status not in STATUS_VALIDOS:
-            raise ValueError(f"Status inválido no manifesto para {entrada.arquivo}: {entrada.status}")
-        vistos.add(entrada.arquivo)
-        entradas.append(entrada)
-    return entradas
+        if entry.file_name in seen:
+            raise ValueError(f"Duplicate file in the manifest: {entry.file_name}")
+        if not _SHA256.match(entry.sha256):
+            raise ValueError(f"Invalid SHA-256 in the manifest for {entry.file_name}")
+        if entry.status not in VALID_STATUSES:
+            raise ValueError(f"Invalid status in the manifest for {entry.file_name}: {entry.status}")
+        seen.add(entry.file_name)
+        entries.append(entry)
+    return entries

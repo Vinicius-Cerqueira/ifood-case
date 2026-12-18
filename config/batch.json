@@ -1,0 +1,13 @@
+{
+  "manifest": "config/manifest.json",
+  "landing": "/Volumes/workspace/ifood_case/landing",
+  "window": {"start": "2023-01-01", "end": "2023-06-01"},
+  "file_prefix": "yellow_tripdata_",
+  "tables": {
+    "bronze": "workspace.ifood_case.bronze_trips",
+    "silver": "workspace.ifood_case.silver_trips",
+    "gold": "workspace.ifood_case.gold_trips",
+    "publications": "workspace.ifood_case.publication_log",
+    "rejections": "workspace.ifood_case.rejection_log"
+  }
+}

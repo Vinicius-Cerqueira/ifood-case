@@ -1,1 +1,1 @@
-"""Implementação principal em lote (PySpark + Delta)."""
+"""Batch pipeline with PySpark and Delta: Bronze, Silver, quality checks and Gold."""
