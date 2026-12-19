@@ -2,7 +2,7 @@
 
 A PySpark pipeline turns five [NYC TLC](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) files into a Delta Lake table of **16,186,282 trips**. Both analyses cover Yellow taxis only. SQL and PySpark calculate the same metrics from one published snapshot.
 
-[Full results](analysis/answers.md) · [SQL](analysis/answers.sql) · [PySpark](analysis/answers.py) · [Pipeline](#from-parquet-to-gold) · [Run the project](#running-on-databricks) · [Execution evidence](docs/operations.md#evidence-from-2026-12-18)
+[Data exploration](analysis/exploration.md) · [Full results](analysis/answers.md) · [SQL](analysis/answers.sql) · [PySpark](analysis/answers.py) · [Pipeline](#from-parquet-to-gold) · [Run the project](#running-on-databricks) · [Execution evidence](docs/operations.md#evidence-from-2026-12-18)
 
 [![Monthly charges averaged $90,120,269.65. In May, passengers per eligible trip peaked at 1.4541 at 02:00 and fell to 1.2610 at 06:00. Open the full tables.](docs/trip-metrics.svg)](analysis/answers.md)
 
@@ -29,9 +29,11 @@ May’s average is **4,636,023 passengers ÷ 3,352,124 eligible trips**. The cal
 
 Coverage is the share of trips included in the average. At **04:00** it fell to **89.50%**, leaving more than one in ten trips unrepresented.
 
+The [vendor breakdown](analysis/exploration.md#4-passenger-counts-in-may) shows where the zeros came from. We keep those trips in Gold because dropping them would remove **US$ 1,534,041.40** from May’s recorded charges.
+
 ## Why the pickup date matters
 
-The April file contains **41 March pickups**. In total, [333 in-range trips landed in another month’s file](validation/check_acceptance.py#L236-L256). Assigning a trip to the wrong month can distort two totals while leaving the five-month average unchanged.
+The [file and pickup month matrix](analysis/exploration.md#3-file-month-and-pickup-month) shows **41 March pickups and 46 May pickups in April’s file**. In total, [333 in-range trips came from another month’s file](validation/check_acceptance.py#L236-L256). Assigning a trip to the wrong month can distort two totals while leaving the five-month average unchanged.
 
 A [regression test](tests/test_batch.py#L295-L308) corrects a March 31 trip in the April file from $10 to $12. March rises from $40 to $42 and April stays at $40. Rebuilding the entire pickup window handles this case without tracking which months each file affects.
 
@@ -46,7 +48,7 @@ The [batch workflow](src/batch/pipeline.py#L23-L39) produces the report. [Spark 
 | [Checks](src/batch/quality.py) | Reconcile row counts and in-range amounts per file before publishing | [Validate each file version](src/sdp/transformations.py) and recheck the rules in the Gold query |
 | [Gold](src/batch/gold.py) | Write the validated Silver snapshot and record the published Gold version | Read the current materialized view |
 
-Bronze holds **16,186,386** rows. Silver excludes 104 pickups outside the window from January 1 (inclusive) to June 1 (exclusive). Both paths preserve identical rows because the source has no confirmed unique trip key.
+Bronze holds **16,186,386** rows. Silver excludes 104 pickups outside the window from January 1 (inclusive) to June 1 (exclusive). Both paths preserve repeated rows. The [137 pairs that match on all five Gold fields](analysis/exploration.md#6-trip-identity-and-duplicates) differ in pickup zone, drop-off zone or distance.
 
 The consumer table `workspace.ifood_case.gold_trips` exposes `VendorID`, `passenger_count`, `total_amount`, `tpep_pickup_datetime` and `tpep_dropoff_datetime`. Both timestamps are `TIMESTAMP_NTZ`.
 
