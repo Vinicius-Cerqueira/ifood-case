@@ -2,7 +2,7 @@
 
 A PySpark pipeline turns five [NYC TLC](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) files into a Delta Lake table of **16,186,282 trips**. Both questions use the same **Yellow taxi fleet**. The analysis job runs SQL and PySpark against one published snapshot.
 
-[Data exploration](analysis/exploration.md) · [Full results](analysis/answers.md) · [SQL](analysis/answers.sql) · [PySpark](analysis/answers.py) · [Pipeline](#from-parquet-to-gold) · [Run the project](#running-on-databricks) · [Execution evidence](docs/operations.md#evidence-from-2026-12-18)
+[Explore](analysis/exploration.md) · [Results](analysis/answers.md) · [SQL](analysis/answers.sql) · [PySpark](analysis/answers.py) · [Architecture](#from-parquet-to-gold) · [Run locally](#reproduce-the-results-locally) · [Databricks](#running-on-databricks) · [Execution evidence](docs/operations.md#evidence-from-2026-12-18)
 
 [![Monthly charges averaged $90,120,269.65. In May, passengers per eligible trip peaked at 1.4541 at 02:00 and fell to 1.2610 at 06:00. Open the full tables.](docs/trip-metrics.svg)](analysis/answers.md)
 
@@ -41,26 +41,51 @@ A [regression test](tests/test_batch.py#L295-L308) corrects a March 31 trip in t
 
 ## From Parquet to Gold
 
-The [batch workflow](src/batch/pipeline.py#L23-L39) produces the report. [Spark Declarative Pipelines (SDP)](src/sdp/pipeline.py) runs separately for comparison. Both [verify all five downloads](src/landing.py) against a [manifest](config/manifest.json) before writing Bronze.
+The [Databricks job](databricks.yml#L146-L165) runs two tasks in sequence. [Python](src/landing.py) verifies five TLC files against the [manifest](config/manifest.json) and stages them in a Unity Catalog volume. Once all five pass, [Spark Declarative Pipelines (SDP)](src/sdp/pipeline.py) refreshes the trip tables.
 
-| Layer | Batch · published results | SDP · comparison |
+[![SDP workflow on Databricks. Python stages verified TLC files. Auto Loader appends to Bronze. Silver filters by pickup date. Gold reruns the validation rules and exposes five trip columns.](docs/architecture.svg)](docs/architecture.svg)
+
+[Full-size SDP diagram](docs/architecture.svg) · [Editable draw.io source](docs/architecture.drawio)
+
+Bronze holds **16,186,386** rows. Silver selects approved file versions and excludes 104 pickups outside the window from January 1 (inclusive) to June 1 (exclusive). Gold exposes **16,186,282 trips**. The pipeline preserves repeated rows. The [137 pairs that match on all five Gold fields](analysis/exploration.md#6-trip-identity-and-duplicates) differ in pickup zone, drop-off zone or distance.
+
+The [validation view](src/sdp/pipeline.py#L76-L91) evaluates [seven rules](src/sdp/transformations.py#L36-L46) per file version. A failed refresh can leave the previous validation result in place, so [Gold reruns the checks](src/sdp/pipeline.py#L94-L100) in its own query.
+
+### Which workflow produced the report?
+
+**The [batch workflow](src/batch/pipeline.py#L23-L39) published the Gold snapshot used for the [results](analysis/answers.md).** It runs independently of SDP. The two workflows share the download code and use separate volumes and tables. The [local DuckDB checks](analysis/exploration.md#reproduce-locally) read the original Parquet files directly.
+
+| Layer | SDP · comparison | Batch · published results |
 |:--|:--|:--|
-| [Bronze](src/batch/bronze.py) | Append each filename and SHA-256 pair once across sequential runs | One Auto Loader flow per staged file version |
-| [Silver](src/batch/silver.py) | Rebuild from approved versions using local pickup time | Materialized view over approved versions |
-| [Checks](src/batch/quality.py) | Reconcile row counts and in-range amounts per file before publishing | [Validate each file version](src/sdp/transformations.py) and recheck the rules in the Gold query |
-| [Gold](src/batch/gold.py) | Write the validated Silver snapshot and record the published Gold version | Read the current materialized view |
+| Bronze | [One Auto Loader flow per staged file version](src/sdp/pipeline.py#L45-L61) | [Append each filename and SHA-256 pair once](src/batch/bronze.py#L160-L180) across sequential runs |
+| Silver | [Materialized view over approved versions](src/sdp/transformations.py#L144-L157) | [Rebuild from approved versions](src/batch/silver.py#L83-L88) using local pickup time |
+| Validation | [Validate each file version](src/sdp/transformations.py) and recheck the rules in the Gold query | [Reconcile row counts and in-range amounts](src/batch/quality.py) per file before publishing |
+| Gold | [Read the current materialized view](src/sdp/pipeline.py#L94-L100) | [Write the validated Silver snapshot](src/batch/gold.py#L69-L78) and record the published Gold version |
 
-Bronze holds **16,186,386** rows. Silver excludes 104 pickups outside the window from January 1 (inclusive) to June 1 (exclusive). Both paths preserve repeated rows. The [137 pairs that match on all five Gold fields](analysis/exploration.md#6-trip-identity-and-duplicates) differ in pickup zone, drop-off zone or distance.
+The report reads `workspace.ifood_case.gold_trips` with five columns — `VendorID`, `passenger_count`, `total_amount`, `tpep_pickup_datetime` and `tpep_dropoff_datetime`. Both timestamps are `TIMESTAMP_NTZ`.
 
-The consumer table `workspace.ifood_case.gold_trips` exposes `VendorID`, `passenger_count`, `total_amount`, `tpep_pickup_datetime` and `tpep_dropoff_datetime`. Both timestamps are `TIMESTAMP_NTZ`.
-
-Writing Gold and logging publication are separate commits. The [analysis job](analysis/run_analysis.py) reads the version from the latest `published` event, so an unconfirmed write cannot change the report.
+Writing Gold and logging publication are separate commits. The [analysis job](analysis/run_analysis.py) reads the version from the latest `published` event. The [recovery diagram](docs/operations.md#batch-failures-and-reruns) shows which snapshot the report reads if the second commit fails.
 
 ### Did the pipelines agree?
 
 **All three layers matched.** The [comparison](validation/compare_pipelines.py) checked column order and types, then ran `EXCEPT ALL` both ways to preserve duplicates. Only ingestion timestamps in Bronze and Silver were excluded. Since both paths share some rules, [DuckDB reference values](validation/check_acceptance.py#L49-L57) provide an independent check.
 
 With unchanged inputs, SDP skipped Silver but recomputed validation and Gold. The final batch job took **55 seconds** and SDP took **1 minute 57 seconds**. Batch keeps corrections and versioned reads simple for these five months. The [timings](docs/operations.md#evidence-from-2026-12-18) alone cannot establish cost or scalability.
+
+## Reproduce the results locally
+
+Run from the repository root in a Python 3.12 virtual environment. DuckDB is the only dependency for this check.
+
+```bash
+python -m pip install duckdb==1.5.5
+python -m analysis.reproduce
+```
+
+The [local runner](analysis/reproduce.py) downloads about 264 MB into `data/` on the first run. It verifies file sizes and SHA-256 hashes against the [manifest](config/manifest.json) on every run. Once the five files are cached, it works offline.
+
+Open **`results/local-answers.md`** for the five monthly totals, all 24 pickup hours and the passenger distribution. The command exits with an error if any displayed table differs from the [published results](analysis/answers.md).
+
+This checks the five [SQL queries](analysis/answers.sql) directly against the Parquets, adapting the timestamp literal and month format for DuckDB. The [exploration queries](analysis/exploration.md#reproduce-locally) provide a separate calculation. Pipeline execution, Delta history and the PySpark cross-check run on Databricks.
 
 ## Running on Databricks
 
@@ -129,4 +154,4 @@ databricks bundle run scenario_tests --profile <profile>
 
 ### Use of AI
 
-AI agents helped explore the Parquet files, evaluate design alternatives and implement substantial parts of both pipelines and the tests. They also reviewed queries against synthetic examples and prepared documentation and charts.
+AI agents helped explore the Parquet files, evaluate design alternatives and implement substantial parts of both pipelines and the tests. They also reviewed queries against synthetic examples and prepared documentation, charts and the editable architecture diagram.

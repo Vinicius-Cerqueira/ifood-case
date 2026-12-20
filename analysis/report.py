@@ -136,12 +136,16 @@ def _monthly_report(monthly: list[dict], average: dict) -> list[str]:
     md = [
         "## 1. Average of the monthly `total_amount` totals",
         "",
-        f"**Answer: US$ {format_decimal(round_half_up(average['monthly_average']))} per month** "
-        f"(average of the {average['months']} monthly totals, US$ {format_decimal(average['monthly_average'], 3)} "
-        "with three decimal places).",
+        (
+            f"**Answer: US$ {format_decimal(round_half_up(average['monthly_average']))} per month** "
+            f"(average of the {average['months']} monthly totals, US$ {format_decimal(average['monthly_average'], 3)} "
+            "with three decimal places)."
+        ),
         "",
-        "Each trip counts in its pickup month. Sums use `DECIMAL(38,6)`, and negative and large "
-        "amounts are kept because the case does not define a rule to exclude them.",
+        (
+            "Each trip counts in its pickup month. Sums use `DECIMAL(38,6)`, and negative and large "
+            "amounts are kept because the case does not define a rule to exclude them."
+        ),
         "",
         "The mean charge per trip divides each month's total by the number of trips in that month.",
         "",
@@ -156,15 +160,19 @@ def _monthly_report(monthly: list[dict], average: dict) -> list[str]:
             f"{format_decimal(x['max_total'])} |"
         )
     md += [
-        f"| **Sum** | {format_integer(average['trips'])} | {format_decimal(average['amount_sum'])} | | "
-        f"{format_integer(sum(x['negative_trips'] for x in monthly))} | "
-        f"{format_decimal(sum((x['negative_sum'] for x in monthly), Decimal(0)))} | |",
+        (
+            f"| **Sum** | {format_integer(average['trips'])} | {format_decimal(average['amount_sum'])} | | "
+            f"{format_integer(sum(x['negative_trips'] for x in monthly))} | "
+            f"{format_decimal(sum((x['negative_sum'] for x in monthly), Decimal(0)))} | |"
+        ),
         f"| **Average of {average['months']} months** | | {format_decimal(average['monthly_average'], 3)} | | | | |",
         "",
-        "With trips as the denominator, the average amount would be "
-        f"US$ {format_decimal(round_half_up(average['average_per_trip']))} per trip "
-        f"({format_decimal(average['amount_sum'])} / {format_integer(average['trips'])}). "
-        "In the main answer, every month has the same weight.",
+        (
+            "With trips as the denominator, the average amount would be "
+            f"US$ {format_decimal(round_half_up(average['average_per_trip']))} per trip "
+            f"({format_decimal(average['amount_sum'])} / {format_integer(average['trips'])}). "
+            "In the main answer, every month has the same weight."
+        ),
         "",
     ]
     return md
@@ -182,12 +190,16 @@ def _passenger_report(hourly: list[dict], may: dict, distribution: list[dict]) -
         "",
         f"The table shows the averages per pickup hour. For the whole month, {may_answer}.",
         "",
-        "The average includes trips from any file with a May pickup and a non-null, non-zero "
-        "`passenger_count`. Coverage is the share of the hour's trips that enter the average.",
+        (
+            "The average includes trips from any file with a May pickup and a non-null, non-zero "
+            "`passenger_count`. Coverage is the share of the hour's trips that enter the average."
+        ),
         "",
-        "The last two columns divide the recorded passengers in each hour by eligible trips and by "
-        "all 31 calendar days, respectively. The May row combines all hours. These counts measure "
-        "recorded boardings. They cannot identify unique riders or unmet demand.",
+        (
+            "The last two columns divide the recorded passengers in each hour by eligible trips and by "
+            "all 31 calendar days, respectively. The May row combines all hours. These counts measure "
+            "recorded boardings. They cannot identify unique riders or unmet demand."
+        ),
         "",
         "| Hour | Trips | Nulls | Zeros | Eligible | Coverage | Passengers | Per eligible trip | Per day |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -196,13 +208,17 @@ def _passenger_report(hourly: list[dict], may: dict, distribution: list[dict]) -
     md += [
         format_hour_row(may),
         "",
-        f"Coverage per hour: {coverage_range(hourly)}. The difference in coverage limits how far the "
-        "averages generalize. The number of passengers in the excluded trips is unknown.",
+        (
+            f"Coverage per hour: {coverage_range(hourly)}. The difference in coverage limits how far the "
+            "averages generalize. The number of passengers in the excluded trips is unknown."
+        ),
         "",
-        "Counting zeros as zero passengers and keeping nulls out, the May average "
-        f"would be {format_average(may['avg_zeros_as_zero'])} "
-        f"({format_integer(may['eligible'] + may['zeros'])} trips with `passenger_count` filled in), "
-        f"versus {format_average(may_average)} under the adopted rule.",
+        (
+            "Counting zeros as zero passengers and keeping nulls out, the May average "
+            f"would be {format_average(may['avg_zeros_as_zero'])} "
+            f"({format_integer(may['eligible'] + may['zeros'])} trips with `passenger_count` filled in), "
+            f"versus {format_average(may_average)} under the adopted rule."
+        ),
         "",
         "### Distribution of `passenger_count` in May",
         "",
@@ -221,26 +237,39 @@ def _passenger_report(hourly: list[dict], may: dict, distribution: list[dict]) -
     )
     md += [
         "",
-        f"The {format_integer(seven_or_more)} trips with 7 or more passengers were kept. "
-        f"The monthly average was {format_average(may_average, 6)}. With only 1 to 6 passengers, "
-        f"it would be {format_average(only_1_to_6, 6)} (difference of {difference}).",
+        (
+            f"The {format_integer(seven_or_more)} trips with 7 or more passengers were kept. "
+            f"The monthly average was {format_average(may_average, 6)}. With only 1 to 6 passengers, "
+            f"it would be {format_average(only_1_to_6, 6)} (difference of {difference})."
+        ),
         "",
     ]
     return md
 
 
-def render(r: dict, checks: dict[str, bool]) -> list[str]:
-    """Build both answers and their checks. The job supplies the header."""
+def render_answers(r: dict) -> list[str]:
+    """Format the business results independently of the engine that computed them."""
     return [
         *_monthly_report(r["q1_monthly_totals"], r["q1_average"][0]),
         *_passenger_report(r["q2_by_hour"], r["q2_may"][0], r["q2_distribution"]),
+    ]
+
+
+def render(r: dict, checks: dict[str, bool]) -> list[str]:
+    """Build both answers and their checks. The job supplies the header."""
+    return [
+        *render_answers(r),
         "## Internal cross-check",
         "",
-        "SQL and PySpark use the same input rows. For passenger averages, daily volume and "
-        "coverage, differences below 1e-12 or nulls in both calculations are accepted.",
+        (
+            "SQL and PySpark use the same input rows. For passenger averages, daily volume and "
+            "coverage, differences below 1e-12 or nulls in both calculations are accepted."
+        ),
         "",
         *(f"- [{'OK' if ok else 'MISMATCH'}] {name}" for name, ok in checks.items()),
         "",
-        "The [batch acceptance checks](../validation/check_acceptance.py) cover the primary metrics. "
-        "The [DuckDB queries](exploration.md#reproduce-locally) also cover the two additional measures.",
+        (
+            "The [batch acceptance checks](../validation/check_acceptance.py) cover the primary metrics. "
+            "The [DuckDB queries](exploration.md#reproduce-locally) also cover the two additional measures."
+        ),
     ]

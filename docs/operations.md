@@ -36,6 +36,22 @@ With a single run, the report marks the comparison as not applicable.
 
 ## Batch failures and reruns
 
+### Which version can the report read?
+
+The [batch job](../src/batch/pipeline.py#L32-L38) writes Gold and then appends a `published` event.
+The [analysis job](../analysis/run_analysis.py#L63-L70) uses the version from the
+[latest published event](../src/batch/gold.py#L46-L56). The versions below illustrate a failure between commits.
+
+[![In this example v2 is published. The next run writes Gold v3 but fails to record publication. The report keeps reading v2 until a successful rerun publishes v4.](recovery.svg)](recovery.svg)
+
+[Full-size recovery diagram](recovery.svg) · [Editable draw.io source](recovery.drawio)
+
+A direct query of Gold can see v3 while the report still reads v2. If no publication exists,
+the analysis stops. Reading an earlier version also requires its Delta history and data files.
+After fixing the failure, rerun `batch_workflow`, check the new `published` event and rerun `analysis`.
+
+### Troubleshooting
+
 - Tasks have `max_retries: 0`. Fix the cause and rerun the job. Each run downloads about
   264 MB to verify the source. A mismatched hash or a pending status adds a row to
   `rejection_log`. The pipeline discards the temporary file and leaves the manifest untouched.
@@ -46,10 +62,8 @@ With a single run, the report marks the comparison as not applicable.
 - If validation fails, Silver may have changed while Gold stays at the previous version. The checks
   detect null pickups and pickups outside the window. A date swap inside the window may preserve
   counts and sums. Aggregates alone do not prove row-by-row equality.
-- The Gold write and the `published` event are separate operations. If the second fails,
-  a direct read of Gold may see newer data than the report. The acceptance check detects
-  the difference between the current and the recorded versions. Query the last published version
-  while it is still in the Delta history, and rerun the job after fixing the failure.
+- If the log write fails, use `batch_checks` to detect a difference between the current Gold
+  version and the last published version. Follow the recovery steps above.
 - Before changing a file hash, review the change at the source. The reference numbers in the
   [acceptance check](../validation/check_acceptance.py) were computed separately with DuckDB and
   match the original hashes. A new version requires reviewing those references.
@@ -130,6 +144,12 @@ The [five SQL blocks and PySpark checks](../analysis/run_analysis.py) ran agains
 temporary view. All five checks passed, and the original table values matched Gold v2 at
 the displayed precision. [DuckDB](../analysis/exploration.md#reproduce-locally) independently
 checked the five monthly means and 24 hourly volumes. This local run did not refresh Gold or SDP.
+
+The [local runner](../README.md#reproduce-the-results-locally) also ran in a clean Python 3.12.14
+environment with DuckDB 1.5.5. All five files (264,426,470 bytes) matched the manifest.
+The monthly, hourly and passenger distribution tables matched the report at displayed precision.
+A second run with downloads disabled produced identical output. Separate checks rejected a
+truncated download and a cached file with different contents but the same size.
 
 ## Known limits
 
