@@ -57,39 +57,45 @@ def nearly_equal(a, b, tolerance=TOLERANCE) -> bool:
 def hourly_results_match(hourly_sql: dict, hourly_api: dict) -> bool:
     return set(hourly_sql) == set(hourly_api) and all(
         all(hourly_sql[h][c] == hourly_api[h][c] for c in HOURLY_COUNTS)
-        and nearly_equal(hourly_sql[h]["avg_passengers"], hourly_api[h]["avg_passengers"])
-        and nearly_equal(hourly_sql[h]["coverage"], hourly_api[h]["coverage"])
+        and all(
+            nearly_equal(hourly_sql[h][c], hourly_api[h][c])
+            for c in ("avg_passengers", "recorded_passengers_per_day", "coverage")
+        )
         for h in hourly_api
     )
 
 
-def check_results(
-    r: dict, totals_api: dict, hourly_api: dict, period_trips: int, average_including_zeros_api
-) -> dict[str, bool]:
+def check_results(r: dict, monthly_api: dict, hourly_api: dict, period_trips: int, may_api: dict) -> dict[str, bool]:
     """Compare the same published rows through SQL and the DataFrame API."""
     average, may = r["q1_average"][0], r["q2_may"][0]
-    monthly = {row["pickup_month"]: row["total_amount"] for row in r["q1_monthly_totals"]}
+    monthly = {row["pickup_month"]: row for row in r["q1_monthly_totals"]}
     hourly = {row["pickup_hour"]: row for row in r["q2_by_hour"]}
-    amount_sum = sum(totals_api.values(), Decimal(0))
+    amount_sum = sum((row["total_amount"] for row in monthly_api.values()), Decimal(0))
     trip_average = amount_sum / period_trips
     return {
-        "Monthly totals in SQL and PySpark": (
-            monthly == totals_api and len(monthly) == len(r["q1_monthly_totals"])
+        "Trips, total charges and mean charge per trip by month": (
+            len(monthly) == len(r["q1_monthly_totals"])
+            and monthly.keys() == monthly_api.keys()
+            and all(
+                monthly[m][c] == monthly_api[m][c]
+                for m in monthly
+                for c in ("trips", "total_amount", "average_per_trip")
+            )
         ),
         "Period sum and average of the monthly totals": (
-            average["months"] == len(totals_api)
+            average["months"] == len(monthly_api)
             and average["amount_sum"] == amount_sum
-            and average["monthly_average"] == amount_sum / len(totals_api)
+            and average["monthly_average"] == amount_sum / len(monthly_api)
         ),
         "Trip count and average amount per trip (difference < 0.000001)": (
             average["trips"] == period_trips
             and nearly_equal(Decimal(average["average_per_trip"]), trip_average, DECIMAL_TOLERANCE)
         ),
-        "Counts, average and coverage per hour in May": (
+        "Counts, passengers per trip, daily volume and coverage per hour in May": (
             len(hourly) == len(r["q2_by_hour"]) and hourly_results_match(hourly, hourly_api)
         ),
-        "May passenger average counting zeros": nearly_equal(
-            may["avg_zeros_as_zero"], average_including_zeros_api
+        "May daily volume and passenger average counting zeros": all(
+            nearly_equal(may[c], may_api[c]) for c in ("avg_zeros_as_zero", "recorded_passengers_per_day")
         ),
     }
 
@@ -121,7 +127,8 @@ def format_hour_row(x: dict) -> str:
     counts = " | ".join(format_integer(x[column]) for column in HOURLY_COUNTS)
     return (
         f"| {label} | {counts} | {percentage(x['eligible'], x['trips'])} | "
-        f"{format_integer(x['passengers'] or 0)} | {format_average(x['avg_passengers'])} |"
+        f"{format_integer(x['passengers'] or 0)} | {format_average(x['avg_passengers'])} | "
+        f"{format_average(x['recorded_passengers_per_day'], 2)} |"
     )
 
 
@@ -136,20 +143,23 @@ def _monthly_report(monthly: list[dict], average: dict) -> list[str]:
         "Each trip counts in its pickup month. Sums use `DECIMAL(38,6)`, and negative and large "
         "amounts are kept because the case does not define a rule to exclude them.",
         "",
-        "| Pickup month | Trips | Total (US$) | Trips with a negative total | Sum of negatives (US$) | Largest total (US$) |",
-        "|---|---:|---:|---:|---:|---:|",
+        "The mean charge per trip divides each month's total by the number of trips in that month.",
+        "",
+        "| Pickup month | Trips | Total (US$) | US$ per trip | Trips below US$0 | Negative sum (US$) | Maximum (US$) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for x in monthly:
         md.append(
             f"| {x['pickup_month']} | {format_integer(x['trips'])} | {format_decimal(x['total_amount'])} | "
+            f"{format_decimal(round_half_up(x['average_per_trip']))} | "
             f"{format_integer(x['negative_trips'])} | {format_decimal(x['negative_sum'])} | "
             f"{format_decimal(x['max_total'])} |"
         )
     md += [
-        f"| **Sum** | {format_integer(average['trips'])} | {format_decimal(average['amount_sum'])} | "
+        f"| **Sum** | {format_integer(average['trips'])} | {format_decimal(average['amount_sum'])} | | "
         f"{format_integer(sum(x['negative_trips'] for x in monthly))} | "
         f"{format_decimal(sum((x['negative_sum'] for x in monthly), Decimal(0)))} | |",
-        f"| **Average of {average['months']} months** | | {format_decimal(average['monthly_average'], 3)} | | | |",
+        f"| **Average of {average['months']} months** | | {format_decimal(average['monthly_average'], 3)} | | | | |",
         "",
         "With trips as the denominator, the average amount would be "
         f"US$ {format_decimal(round_half_up(average['average_per_trip']))} per trip "
@@ -175,8 +185,12 @@ def _passenger_report(hourly: list[dict], may: dict, distribution: list[dict]) -
         "The average includes trips from any file with a May pickup and a non-null, non-zero "
         "`passenger_count`. Coverage is the share of the hour's trips that enter the average.",
         "",
-        "| Hour | Trips | Nulls | Zeros | Eligible | Coverage | Passengers | Average |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "The last two columns divide the recorded passengers in each hour by eligible trips and by "
+        "all 31 calendar days, respectively. The May row combines all hours. These counts measure "
+        "recorded boardings. They cannot identify unique riders or unmet demand.",
+        "",
+        "| Hour | Trips | Nulls | Zeros | Eligible | Coverage | Passengers | Per eligible trip | Per day |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     md.extend(format_hour_row(row) for row in hourly)
     md += [
@@ -222,11 +236,11 @@ def render(r: dict, checks: dict[str, bool]) -> list[str]:
         *_passenger_report(r["q2_by_hour"], r["q2_may"][0], r["q2_distribution"]),
         "## Internal cross-check",
         "",
-        "SQL and PySpark are compared on the same Gold version. For passenger averages and "
+        "SQL and PySpark use the same input rows. For passenger averages, daily volume and "
         "coverage, differences below 1e-12 or nulls in both calculations are accepted.",
         "",
         *(f"- [{'OK' if ok else 'MISMATCH'}] {name}" for name, ok in checks.items()),
         "",
-        "The `batch_checks` job (`validation/check_acceptance.py`) compares the metrics "
-        "with external reference values.",
+        "The [batch acceptance checks](../validation/check_acceptance.py) cover the primary metrics. "
+        "The [DuckDB queries](exploration.md#reproduce-locally) also cover the two additional measures.",
     ]

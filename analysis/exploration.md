@@ -141,7 +141,7 @@ Vendor 1 accounted for **26.61% of non-null counts** and **99.71% of zeros**. Of
 | **Exclude zeros and nulls** | **3,352,124** | **1.383011** |
 | Restrict to 1–6 | 3,352,094 | 1.382953 |
 
-The [hourly query](answers.sql#L43-L58) uses `AVG(NULLIF(passenger_count, 0))` and counts all trips for coverage. Coverage was **95.40%** for May and fell to **89.50% at 04:00**. Publishing coverage makes possible selection bias visible. It cannot tell us the occupancy of the excluded trips.
+The [hourly query](answers.sql#L44-L61) uses `AVG(NULLIF(passenger_count, 0))` and counts all trips for coverage. Coverage was **95.40%** for May and fell to **89.50% at 04:00**. Publishing coverage makes possible selection bias visible. It cannot tell us the occupancy of the excluded trips.
 
 We retained the [30 trips with more than six passengers](answers.md#distribution-of-passenger_count-in-may). The count alone does not establish an error. Both estimates round to 1.3830 at the precision used in the report.
 
@@ -188,7 +188,7 @@ The [TLC dictionary](https://www.nyc.gov/assets/tlc/downloads/pdf/data_dictionar
 
 Negative amounts sum to **−US$ 3,488,304.77**. Removing them would raise the monthly mean by US$ 697,660.95. They span five payment codes, including 32,949 records coded as cash. There is no confirmed trip key linking each negative to an original charge.
 
-The 13 largest charges sum to US$ 24,307.42. The US$ 1,000 cutoff is a sensitivity check. The [published calculation](answers.sql#L8-L41) retains both tails and sums amounts as decimals.
+The 13 largest charges sum to US$ 24,307.42. The US$ 1,000 cutoff is a sensitivity check. The [published calculation](answers.sql#L8-L42) retains both tails and sums amounts as decimals.
 
 <details>
 <summary>SQL · Change one rule at a time and inspect payment codes</summary>
@@ -272,13 +272,14 @@ CREATE TEMP VIEW may_trips AS
 SELECT * FROM trips WHERE pickup_month = '2023-05';
 ```
 
-The queries above read the source Parquets directly. A separate DuckDB cross-check reproduced all five monthly trip counts and charges, all 24 hourly rows for May and the passenger distribution in the [Databricks report on Gold version 2](answers.md), at the precision shown there.
+The queries below read the five source Parquets directly. They reproduce the [monthly and hourly tables](answers.md) and the passenger distribution at the displayed precision. All trips in the window have a recorded charge, so `avg(amount)` independently checks the monthly charge divided by the trip count. Each pickup hour is present on all 31 days in May.
 
 <details>
 <summary>SQL · Cross-check the published tables from the five Parquets</summary>
 
 ```sql
 SELECT pickup_month, count(*) AS trips, sum(amount) AS total,
+       avg(amount) AS average_per_trip,
        count(*) FILTER (WHERE amount < 0) AS neg_count,
        coalesce(sum(amount) FILTER (WHERE amount < 0), 0) AS neg_sum,
        max(amount) AS max_amount
@@ -290,7 +291,9 @@ SELECT hour(tpep_pickup_datetime) AS h, count(*) AS trips,
        count(nullif(passenger_count, 0)) AS eligible,
        100.0 * count(nullif(passenger_count, 0)) / count(*) AS coverage,
        sum(nullif(passenger_count, 0)) AS passengers,
-       avg(nullif(passenger_count, 0)) AS mean
+       avg(nullif(passenger_count, 0)) AS mean,
+       sum(nullif(passenger_count, 0)) / 31 AS recorded_passengers_per_day,
+       count(DISTINCT CAST(tpep_pickup_datetime AS DATE)) AS days_present
 FROM may_trips GROUP BY 1 ORDER BY 1;
 
 SELECT passenger_count, count(*) AS n

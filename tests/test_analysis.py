@@ -8,13 +8,10 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from pyspark.sql import functions as F
 
 import report
-from answers import monthly_totals, passengers_by_hour
 from batch.config import Config
-from batch.silver import pickup_window
-from run_analysis import run_queries
+from run_analysis import cross_check, run_queries
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,7 +30,6 @@ WINDOW = Config(
     start=date(2023, 1, 1),
     end=date(2023, 6, 1),
 )
-MAY = (date(2023, 5, 1), date(2023, 6, 1))
 
 
 def _trip(pickup: str, passengers, total: float):
@@ -59,9 +55,10 @@ HOUR_08 = {
     "eligible": 0,
     "passengers": None,
     "avg_passengers": None,
+    "recorded_passengers_per_day": None,
     "coverage": 0.0,
 }
-ROW_08 = "| 08 | 2 | 1 | 1 | 0 | 0.00% | 0 | no valid observations |"
+ROW_08 = "| 08 | 2 | 1 | 1 | 0 | 0.00% | 0 | no valid observations | no valid observations |"
 
 CASES = {
     # Rows, amount, count, means, May metrics, coverage range and rendered rows
@@ -78,6 +75,7 @@ CASES = {
             "eligible": 0,
             "passengers": None,
             "avg_passengers": None,
+            "recorded_passengers_per_day": None,
             "avg_1_to_6": None,
             "avg_zeros_as_zero": 0.0,
         },
@@ -97,11 +95,12 @@ CASES = {
             "eligible": 1,
             "passengers": 3,
             "avg_passengers": 3.0,
+            "recorded_passengers_per_day": pytest.approx(3 / 31),
             "avg_1_to_6": 3.0,
             "avg_zeros_as_zero": 1.5,
         },
         "lowest at 08h (0.00%) and highest at 09h (100.00%)",
-        [ROW_08, "| 09 | 1 | 0 | 0 | 1 | 100.00% | 3 | 3.0000 |"],
+        [ROW_08, "| 09 | 1 | 0 | 0 | 1 | 100.00% | 3 | 3.0000 | 0.10 |"],
     ),
 }
 
@@ -123,19 +122,13 @@ def test_hour_with_only_zero_and_null_passengers(spark, case):
     may = r["q2_may"][0]
     assert {k: may[k] for k in expected_may} == expected_may
     assert r["q1_average"][0]["amount_sum"] == amount_sum and r["q1_average"][0]["trips"] == trips
+    assert [m["average_per_trip"] for m in r["q1_monthly_totals"]] == [10, 20, 30, -5, 5]
+    if len(table) > 1:
+        # Only one day has a trip at 09:00. All 31 days count towards the volume.
+        assert r["q2_by_hour"][1]["recorded_passengers_per_day"] == pytest.approx(3 / 31)
 
-    # Check SQL and DataFrame calculations agree even when both averages are null.
-    hourly_api = {x["pickup_hour"]: x.asDict() for x in passengers_by_hour(gold, *MAY).collect()}
-    assert hourly_api[8]["avg_passengers"] is None and hourly_api[8]["coverage"] == 0.0
-    checks = report.check_results(
-        r,
-        totals_api=monthly_totals(gold, WINDOW),
-        hourly_api=hourly_api,
-        period_trips=gold.where(pickup_window(WINDOW)).count(),
-        average_including_zeros_api=gold.where(F.month("tpep_pickup_datetime") == 5)
-        .agg(F.avg("passenger_count"))
-        .first()[0],
-    )
+    # Exercise the same SQL and DataFrame checks as the analysis job.
+    checks = cross_check(r, gold, WINDOW)
     assert all(checks.values()), checks
 
     # Check the rendered table and the alternative assumptions.
@@ -162,6 +155,7 @@ def test_checks_compare_nulls_explicitly():
     assert report.hourly_results_match({8: dict(HOUR_08)}, expected)
     assert not report.hourly_results_match({8: dict(HOUR_08, avg_passengers=1.0)}, expected)
     assert not report.hourly_results_match({8: dict(HOUR_08, zeros=0)}, expected)
+    assert not report.hourly_results_match({8: dict(HOUR_08, recorded_passengers_per_day=0)}, expected)
     assert report.format_average(None) == report.NO_OBSERVATIONS
     assert report.format_hour_row(HOUR_08) == ROW_08
 
@@ -177,7 +171,10 @@ def test_coverage_range_shows_ties():
 
 def test_same_average_can_hide_missing_or_duplicate_groups():
     # Two months with equal totals. A single month would produce the very same average.
-    totals = {"2023-04": Decimal(10), "2023-05": Decimal(10)}
+    monthly = {
+        month: {"trips": 2, "total_amount": Decimal(10), "average_per_trip": Decimal(5)}
+        for month in ("2023-04", "2023-05")
+    }
     average = {
         "months": 2,
         "amount_sum": Decimal(20),
@@ -185,18 +182,21 @@ def test_same_average_can_hide_missing_or_duplicate_groups():
         "trips": 4,
         "average_per_trip": 5,
     }
+    may = {"avg_zeros_as_zero": 0.0, "recorded_passengers_per_day": None}
     rows = {
-        "q1_monthly_totals": [{"pickup_month": month, "total_amount": amount} for month, amount in totals.items()],
+        "q1_monthly_totals": [dict(metrics, pickup_month=month) for month, metrics in monthly.items()],
         "q1_average": [average],
         "q2_by_hour": [HOUR_08],
-        "q2_may": [{"avg_zeros_as_zero": 0.0}],
+        "q2_may": [may],
     }
 
     def matches(**changes):
-        checks = report.check_results(rows | changes, totals, {8: HOUR_08}, 4, 0.0)
+        checks = report.check_results(rows | changes, monthly, {8: HOUR_08}, 4, may)
         return all(checks.values())
 
     assert matches()
     assert not matches(q1_average=[dict(average, months=1, amount_sum=Decimal(10))])
     assert not matches(q1_monthly_totals=rows["q1_monthly_totals"] * 2)
+    assert not matches(q1_monthly_totals=[dict(row, average_per_trip=10) for row in rows["q1_monthly_totals"]])
+    assert not matches(q2_may=[dict(may, recorded_passengers_per_day=0)])
     assert not matches(q2_by_hour=[HOUR_08, HOUR_08])

@@ -107,7 +107,7 @@ loaded above, so no file was new.
 |---|---|---|
 | `batch_workflow` | 55 s | no file inserted; Silver and Gold version 2 published |
 | `batch_checks` | 1 min 17 s | 20 criteria, 0 mismatches |
-| `analysis` | 23 s | [answers.md](../analysis/answers.md), copied from the log without edits; five SQL × PySpark checks OK |
+| `analysis` | 23 s | [Original Gold v2 report](https://github.com/Vinicius-Cerqueira/ifood-case/blob/1d54745f0f2d307b945a37597e4d52e22745fa98/analysis/answers.md) copied from the log with all five SQL and PySpark checks passing |
 | `sdp_workflow` | 1 min 57 s | no new rows in Bronze; pipeline update 68.2 s |
 | `sdp_checks` | 1 min 49 s | 19 criteria, 0 mismatches; Bronze, Silver and Gold equal to batch, `EXCEPT ALL` (0, 0) |
 | `scenario_tests` | 17 min 30 s | 66 passed |
@@ -115,7 +115,21 @@ loaded above, so no file was new.
 Every task printed the identity `96a0305bf9a25e02f9f9f1ce003c2a038ce3b2d6e73f568922221c3604c06bec`.
 
 Locally, `python -m pytest -q -m "not spark"` with Python 3.12.14 and `requirements.txt` gave
-23 passed and 43 deselected. The Spark tests ran only on Databricks.
+23 passed and 43 deselected. On December 18 the Spark tests ran only on Databricks.
+
+## Local analysis check on 2026-12-19
+
+The [expanded report](../analysis/answers.md) adds the mean charge per trip in each month and
+the average recorded passenger volume per calendar day in each May pickup hour.
+The December 18 job timings, fingerprint and test counts apply to the earlier version.
+
+Local Spark 4.2.0 read each of the five [manifest](../config/manifest.json) files separately
+after the file hashes matched. The check selected the local pickup timestamp, amount and
+passenger count, cast the count to `BIGINT` and combined the files with `unionByName`.
+The [five SQL blocks and PySpark checks](../analysis/run_analysis.py) ran against that
+temporary view. All five checks passed, and the original table values matched Gold v2 at
+the displayed precision. [DuckDB](../analysis/exploration.md#reproduce-locally) independently
+checked the five monthly means and 24 hourly volumes. This local run did not refresh Gold or SDP.
 
 ## Known limits
 

@@ -19,19 +19,23 @@ def run_queries(spark, sql_path, source: str) -> dict:
 
 
 def cross_check(results, gold, cfg) -> dict[str, bool]:
-    from answers import monthly_totals, passengers_by_hour
+    from answers import monthly_metrics, passengers_by_hour
     from pyspark.sql import functions as F
     from report import check_results
 
     from batch.silver import pickup_between, pickup_window
 
     hourly = passengers_by_hour(gold, *MAY).collect()
+    may = gold.where(pickup_between(*MAY)).agg(
+        F.avg("passenger_count").alias("avg_zeros_as_zero"),
+        (F.sum(F.nullif("passenger_count", F.lit(0))) / (MAY[1] - MAY[0]).days).alias("recorded_passengers_per_day"),
+    )
     return check_results(
         results,
-        totals_api=monthly_totals(gold, cfg),
+        monthly_api=monthly_metrics(gold, cfg),
         hourly_api={row["pickup_hour"]: row.asDict() for row in hourly},
         period_trips=gold.where(pickup_window(cfg)).count(),
-        average_including_zeros_api=gold.where(pickup_between(*MAY)).agg(F.avg("passenger_count")).first()[0],
+        may_api=may.first().asDict(),
     )
 
 

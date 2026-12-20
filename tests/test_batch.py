@@ -375,6 +375,7 @@ def test_two_runs_produce_same_results(spark, test_env):
             "zeros": 1,
             "eligible": 3,
             "avg_passengers": pytest.approx((2 + 4 + 8) / 3),
+            "recorded_passengers_per_day": pytest.approx(14 / 31),
             "coverage": pytest.approx(0.6),
         },
         {
@@ -384,6 +385,7 @@ def test_two_runs_produce_same_results(spark, test_env):
             "zeros": 0,
             "eligible": 1,
             "avg_passengers": 1.0,
+            "recorded_passengers_per_day": pytest.approx(1 / 31),
             "coverage": 1.0,
         },
     ]

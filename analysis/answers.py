@@ -17,22 +17,31 @@ from batch.quality import SUM_TYPE
 from batch.silver import pickup_between, pickup_window
 
 
-def monthly_totals(gold: DataFrame, cfg: Config) -> dict[str, Decimal]:
+def monthly_metrics(gold: DataFrame, cfg: Config) -> dict[str, dict]:
+    """Use one aggregation for the fleet total and the mean charge per trip in each month."""
     rows = (
         gold.where(pickup_window(cfg))
         .groupBy(F.date_format("tpep_pickup_datetime", "yyyy-MM").alias("pickup_month"))
-        .agg(F.sum(F.col("total_amount").cast(SUM_TYPE)).alias("total"))
+        .agg(
+            F.count("*").alias("trips"),
+            F.sum(F.col("total_amount").cast(SUM_TYPE)).alias("total_amount"),
+        )
+        .withColumn("average_per_trip", F.col("total_amount") / F.col("trips"))
         .collect()
     )
-    totals = {r["pickup_month"]: r["total"] for r in rows}
+    metrics = {r["pickup_month"]: r.asDict() for r in rows}
     months = cfg.months()
-    missing = [m for m in months if m not in totals]
+    missing = [m for m in months if m not in metrics]
     if missing:
         raise PublicationBlocked([f"month without data in the consumption layer: {m}" for m in missing])
-    without_amount = [m for m in months if totals[m] is None]
+    without_amount = [m for m in months if metrics[m]["total_amount"] is None]
     if without_amount:
         raise PublicationBlocked([f"month without any total_amount: {m}" for m in without_amount])
-    return {m: totals[m] for m in months}
+    return {m: metrics[m] for m in months}
+
+
+def monthly_totals(gold: DataFrame, cfg: Config) -> dict[str, Decimal]:
+    return {m: row["total_amount"] for m, row in monthly_metrics(gold, cfg).items()}
 
 
 def monthly_average(gold: DataFrame, cfg: Config) -> Decimal:
@@ -41,7 +50,7 @@ def monthly_average(gold: DataFrame, cfg: Config) -> Decimal:
 
 
 def passengers_by_hour(gold: DataFrame, start: date, end: date) -> DataFrame:
-    """Keep every trip for coverage, even in hours with no eligible observations."""
+    """Keep all trips for coverage and all calendar days in [start, end) for volume."""
     pax = F.col("passenger_count")
     eligible = pax.isNotNull() & (pax != 0)
     return (
@@ -53,6 +62,7 @@ def passengers_by_hour(gold: DataFrame, start: date, end: date) -> DataFrame:
             F.count_if(pax == 0).alias("zeros"),
             F.count_if(eligible).alias("eligible"),
             F.avg(F.when(eligible, pax)).alias("avg_passengers"),
+            (F.sum(F.when(eligible, pax)) / (end - start).days).alias("recorded_passengers_per_day"),
         )
         .withColumn("coverage", F.col("eligible") / F.col("trips"))
         .orderBy("pickup_hour")
